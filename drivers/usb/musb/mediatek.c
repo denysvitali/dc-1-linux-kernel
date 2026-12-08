@@ -15,6 +15,7 @@
 #include <linux/platform_device.h>
 #include <linux/usb/role.h>
 #include <linux/usb/usb_phy_generic.h>
+#include <asm/setup.h>
 #include "musb_core.h"
 #include "musb_dma.h"
 
@@ -68,21 +69,46 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 	struct musb *musb = glue->musb;
 	u8 devctl = readb(musb->mregs + MUSB_DEVCTL);
 	enum usb_role new_role;
+	int ret;
 
 	if (role == glue->role)
 		return 0;
 
 	switch (role) {
 	case USB_ROLE_HOST:
+		new_role = USB_ROLE_HOST;
+		if (glue->role == USB_ROLE_NONE) {
+			ret = phy_power_on(glue->phy);
+			if (ret)
+				return ret;
+		}
+
+		/* Leave the gadget driver bound (unbind wedges configfs
+		 * and musb_gadget_stop() also stops the host). Just drop
+		 * D+ so a hub can see a host, not a device.
+		 */
+		if (musb->g.udc)
+			usb_gadget_disconnect(&musb->g);
+
+		/*
+		 * Force ID low before starting the MUSB session. Starting the
+		 * session while the PHY still reports B-device makes MUSB wait
+		 * for locally-sourced VBUS and raise VBUS_ERROR on a charging
+		 * hub, where the tablet is deliberately a sink and data host.
+		 */
+		ret = phy_set_mode(glue->phy, PHY_MODE_USB_HOST);
+		if (!ret)
+			ret = musb_set_host(musb);
+		if (ret) {
+			phy_set_mode(glue->phy, glue->phy_mode);
+			if (glue->role == USB_ROLE_NONE)
+				phy_power_off(glue->phy);
+			else if (musb->g.udc && musb->gadget_driver)
+				usb_gadget_connect(&musb->g);
+			return ret;
+		}
 		musb->xceiv->otg->state = OTG_STATE_A_WAIT_VRISE;
 		glue->phy_mode = PHY_MODE_USB_HOST;
-		new_role = USB_ROLE_HOST;
-		if (glue->role == USB_ROLE_NONE)
-			phy_power_on(glue->phy);
-
-		devctl |= MUSB_DEVCTL_SESSION;
-		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
-		MUSB_HST_MODE(musb);
 		break;
 	case USB_ROLE_DEVICE:
 		musb->xceiv->otg->state = OTG_STATE_B_IDLE;
@@ -94,12 +120,16 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 			phy_power_on(glue->phy);
 
 		MUSB_DEV_MODE(musb);
+		if (musb->g.udc && musb->gadget_driver)
+			usb_gadget_connect(&musb->g);
 		break;
 	case USB_ROLE_NONE:
 		glue->phy_mode = PHY_MODE_USB_OTG;
 		new_role = USB_ROLE_NONE;
 		devctl &= ~MUSB_DEVCTL_SESSION;
 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
+		if (musb->g.udc)
+			usb_gadget_disconnect(&musb->g);
 		if (glue->role != USB_ROLE_NONE)
 			phy_power_off(glue->phy);
 
@@ -274,15 +304,17 @@ static int mtk_musb_init(struct musb *musb)
 			return ret;
 	}
 
-	ret = phy_init(glue->phy);
-	if (ret)
-		goto err_phy_init;
+	if (glue->phy) {
+		ret = phy_init(glue->phy);
+		if (ret)
+			goto err_phy_init;
 
-	ret = phy_power_on(glue->phy);
-	if (ret)
-		goto err_phy_power_on;
+		ret = phy_power_on(glue->phy);
+		if (ret)
+			goto err_phy_power_on;
 
-	phy_set_mode(glue->phy, glue->phy_mode);
+		phy_set_mode(glue->phy, glue->phy_mode);
+	}
 
 #if defined(CONFIG_USB_INVENTRA_DMA)
 	musb_writel(musb->mregs, MUSB_HSDMA_INTR,
@@ -293,7 +325,8 @@ static int mtk_musb_init(struct musb *musb)
 	return 0;
 
 err_phy_power_on:
-	phy_exit(glue->phy);
+	if (glue->phy)
+		phy_exit(glue->phy);
 err_phy_init:
 	if (musb->port_mode == MUSB_OTG)
 		mtk_otg_switch_exit(glue);
@@ -337,8 +370,10 @@ static int mtk_musb_exit(struct musb *musb)
 	struct mtk_glue *glue = dev_get_drvdata(dev->parent);
 
 	mtk_otg_switch_exit(glue);
-	phy_power_off(glue->phy);
-	phy_exit(glue->phy);
+	if (glue->phy) {
+		phy_power_off(glue->phy);
+		phy_exit(glue->phy);
+	}
 	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
 
 	pm_runtime_put_sync(dev);
@@ -454,7 +489,7 @@ static int mtk_musb_probe(struct platform_device *pdev)
 	glue->phy = devm_of_phy_get_by_index(dev, np, 0);
 	if (IS_ERR(glue->phy))
 		return dev_err_probe(dev, PTR_ERR(glue->phy),
-				"fail to getting phy\n");
+				     "fail to getting phy\n");
 
 	glue->usb_phy = usb_phy_generic_register();
 	if (IS_ERR(glue->usb_phy))
@@ -531,6 +566,13 @@ static struct platform_driver mtk_musb_driver = {
 };
 
 module_platform_driver(mtk_musb_driver);
+
+/*
+ * Jagar finite-watchdog diagnostic.  The stock DT reaches userspace and its
+ * patched MUSB node is populated, but driver-core matching never invokes this
+ * probe.  Retry the exact upstream probe late, only while the device is still
+ * unbound, so dependency failures become visible through the stage oracle.
+ */
 
 MODULE_DESCRIPTION("MediaTek MUSB Glue Layer");
 MODULE_AUTHOR("Min Guo <min.guo@mediatek.com>");

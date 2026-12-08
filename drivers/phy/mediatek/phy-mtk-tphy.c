@@ -15,6 +15,7 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -111,11 +112,20 @@
 
 #define U3P_U2PHYDTM1		0x06C
 #define P2C_RG_UART_EN			BIT(16)
+#define P2C_FORCE_VBUSVALID		BIT(13)
+#define P2C_FORCE_SESSEND		BIT(12)
+#define P2C_FORCE_BVALID		BIT(11)
+#define P2C_FORCE_AVALID		BIT(10)
 #define P2C_FORCE_IDDIG		BIT(9)
 #define P2C_RG_VBUSVALID		BIT(5)
 #define P2C_RG_SESSEND			BIT(4)
+#define P2C_RG_BVALID			BIT(3)
 #define P2C_RG_AVALID			BIT(2)
 #define P2C_RG_IDDIG			BIT(1)
+#define P2C_FORCE_SESSION_VALID		(P2C_FORCE_VBUSVALID | \
+					 P2C_FORCE_SESSEND | \
+					 P2C_FORCE_BVALID | \
+					 P2C_FORCE_AVALID)
 
 #define U3P_U2PHYBC12C		0x080
 #define P2C_RG_CHGDT_EN		BIT(0)
@@ -333,6 +343,7 @@ struct mtk_phy_instance {
 	int discth;
 	int pre_emphasis;
 	bool bc12_en;
+	bool force_vbus_valid;
 	bool type_force_mode;
 };
 
@@ -933,13 +944,30 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
 	tmp = readl(u2_banks->com + U3P_U2PHYDTM1);
 	switch (mode) {
 	case PHY_MODE_USB_DEVICE:
+		/* TCPM validates VBUS on boards whose UTMI input stays at SessEnd.
+		 * Device mode needs the same override as host mode, with BVALID
+		 * asserted so MUSB can attach the bound gadget to the host.
+		 */
+		if (instance->force_vbus_valid) {
+			tmp |= P2C_FORCE_SESSION_VALID | P2C_RG_VBUSVALID |
+			       P2C_RG_AVALID | P2C_RG_BVALID;
+			tmp &= ~P2C_RG_SESSEND;
+		} else {
+			tmp &= ~P2C_FORCE_SESSION_VALID;
+		}
 		tmp |= P2C_FORCE_IDDIG | P2C_RG_IDDIG;
 		break;
 	case PHY_MODE_USB_HOST:
+		if (instance->force_vbus_valid) {
+			tmp |= P2C_FORCE_SESSION_VALID |
+			       P2C_RG_VBUSVALID | P2C_RG_AVALID;
+			tmp &= ~(P2C_RG_SESSEND | P2C_RG_BVALID);
+		}
 		tmp |= P2C_FORCE_IDDIG;
 		tmp &= ~P2C_RG_IDDIG;
 		break;
 	case PHY_MODE_USB_OTG:
+		tmp &= ~P2C_FORCE_SESSION_VALID;
 		tmp &= ~(P2C_FORCE_IDDIG | P2C_RG_IDDIG);
 		break;
 	default:
@@ -1133,6 +1161,8 @@ static void phy_parse_property(struct mtk_tphy *tphy,
 		return;
 
 	instance->bc12_en = device_property_read_bool(dev, "mediatek,bc12");
+	instance->force_vbus_valid =
+		device_property_read_bool(dev, "mediatek,force-vbus-valid");
 	device_property_read_u32(dev, "mediatek,eye-src",
 				 &instance->eye_src);
 	device_property_read_u32(dev, "mediatek,eye-vrt",
@@ -1672,6 +1702,36 @@ static struct platform_driver mtk_tphy_driver = {
 };
 
 module_platform_driver(mtk_tphy_driver);
+
+#ifndef MODULE
+/*
+ * Jagar diagnostic: the stock-DTB platform device is populated but does not
+ * bind through driver core.  Register the upstream provider late if it remains
+ * unbound, before the corresponding late MUSB fallback runs.
+ */
+static int __init jagar_force_tphy_probe(void)
+{
+	struct device_node *np;
+	struct platform_device *pdev;
+
+	np = of_find_compatible_node(NULL, NULL,
+				     "mediatek,generic-tphy-v2");
+	if (!np)
+		return 0;
+
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return 0;
+
+	if (!pdev->dev.driver)
+		mtk_tphy_probe(pdev);
+
+	put_device(&pdev->dev);
+	return 0;
+}
+late_initcall(jagar_force_tphy_probe);
+#endif
 
 MODULE_AUTHOR("Chunfeng Yun <chunfeng.yun@mediatek.com>");
 MODULE_DESCRIPTION("MediaTek T-PHY driver");

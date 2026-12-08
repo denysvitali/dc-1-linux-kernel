@@ -731,6 +731,42 @@ config CHARGER_MT6370
 	  This driver can also be built as a module. If so, the module
 	  will be called "mt6370-charger".
 
+config CHARGER_MT6375
+	tristate "MediaTek MT6375 Charger Driver"
+	depends on I2C && OF
+	select REGMAP_I2C
+	help
+	  Say Y here to report the autonomous MT6375 charger's status through
+	  the power-supply class and to manage its current limits. The
+	  platform has no Type-C/PD or BC1.2 driver in its bootloader device
+	  tree, so the charger only knows the static configuration left by
+	  the bootloader; this driver raises both the input current limit and
+	  the fast-charge current target above those 500 mA defaults once
+	  VBUS is present, exposes both as writable properties so userspace
+	  can override them, spawns the TCPCI bank's Type-C driver for PD,
+	  and applies negotiated PD contracts to the input stage. It does
+	  not control charging enable, the charger watchdog, interrupts, or
+	  the constant-charge voltage.
+
+	  If built as a module, it will be called mt6375-charger.
+
+config BATTERY_MT6358_FG
+	tristate "MediaTek MT6358/MT6366 PMIC coulomb-counting fuel gauge"
+	depends on MFD_MT6397 || COMPILE_TEST
+	depends on OF
+	help
+	  Say Y here to report battery current, accumulated charge and state of
+	  charge from the MT6358/MT6366 PMIC's FGADC block, which measures pack
+	  current and integrates it in hardware. Current and charge are measured;
+	  the state of charge is coulomb-counted from an open-circuit-voltage
+	  seed taken at boot, against the pack's design capacity.
+
+	  This is not MediaTek's full gauge stack and does not learn capacity. It
+	  is intended for boards whose pack-side gauge cannot be reached, such as
+	  the Daylight DC-1, where the BQ78Z100 does not answer on i2c.
+
+	  If built as a module, it will be called mt6358_fg.
+
 config CHARGER_QCOM_SMBB
 	tristate "Qualcomm Switch-Mode Battery Charger and Boost"
 	depends on MFD_SPMI_PMIC || COMPILE_TEST
