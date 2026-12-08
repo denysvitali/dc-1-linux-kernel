@@ -168,6 +168,7 @@
 enum mtk_iommu_plat {
 	M4U_MT2712,
 	M4U_MT6779,
+	M4U_MT6789,
 	M4U_MT6795,
 	M4U_MT8167,
 	M4U_MT8173,
@@ -241,6 +242,8 @@ struct mtk_iommu_plat_data {
 	};
 
 	unsigned char       larbid_remap[MTK_LARB_COM_MAX][MTK_LARB_SUBCOM_MAX];
+	/* Probe every DT larb when zero, otherwise only the selected larbs. */
+	u32                 probe_larb_mask;
 };
 
 struct mtk_iommu_bank_data {
@@ -270,6 +273,9 @@ struct mtk_iommu_data {
 
 	struct regmap			*pericfg;
 	struct mutex			mutex; /* Protect m4u_group/m4u_dom above */
+	atomic_t			jagar_handoff_fault_seq;
+	bool				jagar_handoff_pm_held;
+	bool				jagar_handoff_failed;
 
 	/*
 	 * In the sharing pgtable case, list data->list to the global list like m4ulist.
@@ -291,6 +297,19 @@ struct mtk_iommu_domain {
 	struct mutex			mutex; /* Protect "data" in this structure */
 };
 
+struct mtk_iommu_mt6789_regs {
+	u32 ttbr;
+	u32 ctrl;
+	u32 vld_pa_rng;
+	u32 dcm_dis;
+	u32 wr_len_ctrl;
+	u32 misc_ctrl;
+	u32 int_control;
+	u32 int_main_control;
+	u32 ivrp;
+	u32 inv_sel;
+};
+
 static int mtk_iommu_bind(struct device *dev)
 {
 	struct mtk_iommu_data *data = dev_get_drvdata(dev);
@@ -307,7 +326,10 @@ static void mtk_iommu_unbind(struct device *dev)
 
 static const struct iommu_ops mtk_iommu_ops;
 
-static int mtk_iommu_hw_init(const struct mtk_iommu_data *data, unsigned int bankid);
+static int mtk_iommu_hw_init(const struct mtk_iommu_data *data,
+			     unsigned int bankid, bool request_irq);
+static bool mtk_iommu_is_jagar_handoff(struct device *dev);
+static int mt6789_boot_fb_resource(struct device *dev, struct resource *res);
 
 #define MTK_IOMMU_TLB_ADDR(iova) ({					\
 	dma_addr_t _addr = iova;					\
@@ -346,14 +368,87 @@ static LIST_HEAD(m4ulist);	/* List all the M4U HWs */
 
 #define MTK_IOMMU_IOVA_SZ_4G		(SZ_4G - SZ_8M) /* 8M as gap */
 
+/* Immutable LK framebuffer identity on the Daylight DC-1 (Jagar). */
+#define MT6789_JAGAR_FB_BASE		0xfe8c1000ULL
+#define MT6789_JAGAR_VRAM_SIZE		0x01650000
+#define MT6789_JAGAR_FB_SLOT_SIZE	0x0076c000
+#define MT6789_JAGAR_FB_WIDTH		1200
+#define MT6789_JAGAR_FB_HEIGHT		1600
+#define MT6789_JAGAR_FB_PITCH		4800
+
+/* MT6789 OVL0 registers needed before the DRM driver owns the block. */
+#define MT6789_OVL_EN			0x000c
+#define MT6789_OVL_DATAPATH_CON		0x0024
+#define MT6789_OVL_SRC_CON		0x002c
+#define MT6789_OVL_CON(n)		(0x0030 + 0x20 * (n))
+#define MT6789_OVL_SRC_SIZE(n)		(0x0038 + 0x20 * (n))
+#define MT6789_OVL_PITCH_MSB(n)		(0x0040 + 0x20 * (n))
+#define MT6789_OVL_PITCH(n)		(0x0044 + 0x20 * (n))
+#define MT6789_OVL_RDMA_CTRL(n)		(0x00c0 + 0x20 * (n))
+#define MT6789_OVL_RDMA_EN		BIT(0)
+#define MT6789_OVL_FLOW_CTRL_DBG	0x0240
+#define MT6789_OVL_RDMA_DBG(n)		(0x024c + 0x4 * (n))
+#define MT6789_OVL_ADDR(n)		(0x0f40 + 0x20 * (n))
+
+#define MT6789_OVL_FLOW_FSM_MASK	GENMASK(9, 0)
+#define MT6789_OVL_FLOW_H_W_RST		0x100
+#define MT6789_OVL_RDMA_DBG_WARM_RST	GENMASK(2, 0)
+#define MT6789_OVL_RDMA_DBG_IDLE	1
+#define MT6789_OVL_PITCH_MSB_2ND_SUBBUF	BIT(16)
+#define MT6789_JAGAR_OVL_CON		0x000021ff
+
 static const struct mtk_iommu_iova_region single_domain[] = {
 	{.iova_base = 0,		.size = MTK_IOMMU_IOVA_SZ_4G},
 };
 
+#define MT6789_MULTI_REGION_NR_MAX	3
 #define MT8192_MULTI_REGION_NR_MAX	6
 
+#define MT6789_MULTI_REGION_NR	(IS_ENABLED(CONFIG_ARCH_DMA_ADDR_T_64BIT) ? \
+				 MT6789_MULTI_REGION_NR_MAX : 1)
 #define MT8192_MULTI_REGION_NR	(IS_ENABLED(CONFIG_ARCH_DMA_ADDR_T_64BIT) ? \
 				 MT8192_MULTI_REGION_NR_MAX : 1)
+
+/*
+ * MT6789 (marketed as Helio G99; the tablet variant is MT8781).
+ *
+ * DERIVED: the three domains and their bases come from the vendor MT8781
+ * kernel, drivers/iommu/mtk_iommu.c::mt6789_multi_dom[]:
+ *	{0, SZ_4G} disp / {SZ_4G, SZ_4G} vdec / {2*SZ_4G, SZ_4G} cam+mdp
+ * and are corroborated by the NORMAL_DOM/VDEC_DOM/CAMMDP_DOM numbering in
+ * include/dt-bindings/memory/mediatek,mt6789-memory-port.h (0/1/2).
+ *
+ * DELIBERATE DEVIATION: the vendor uses a full SZ_4G per region, we use
+ * MTK_IOMMU_IOVA_SZ_4G (SZ_4G - SZ_8M), the mainline convention used by every
+ * other multi-domain SoC here. That only shrinks each region, so it cannot
+ * create an out-of-range IOVA that the vendor layout would not also create.
+ */
+static const struct mtk_iommu_iova_region mt6789_multi_dom[MT6789_MULTI_REGION_NR] = {
+	{ .iova_base = 0x0,		.size = MTK_IOMMU_IOVA_SZ_4G},	/* disp:     0 ~ 4G */
+	#if IS_ENABLED(CONFIG_ARCH_DMA_ADDR_T_64BIT)
+	{ .iova_base = SZ_4G,		.size = MTK_IOMMU_IOVA_SZ_4G},	/* vdec:    4G ~ 8G */
+	{ .iova_base = SZ_4G * 2,	.size = MTK_IOMMU_IOVA_SZ_4G},	/* cam/mdp: 8G ~ 12G */
+	#endif
+};
+
+/*
+ * DERIVED, not guessed: every port define in
+ * include/dt-bindings/memory/mediatek,mt6789-memory-port.h carries its domain
+ * in the MTK_M4U_PORT_ID() macro, and each larb uses exactly one domain:
+ *	NORMAL_DOM (0): larb0, larb1
+ *	VDEC_DOM   (1): larb4, larb7
+ *	CAMMDP_DOM (2): larb2, larb9, larb13, larb14, larb16, larb17, larb19, larb20
+ * (verified mechanically over all 132 port defines in that header; the header's
+ * own top-of-file comment states the same grouping). Larbs 3/5/6/8/10/11/12/15/18
+ * do not exist on this SoC, hence the zero rows.
+ */
+static const unsigned int mt6789_larb_region_msk[MT6789_MULTI_REGION_NR_MAX][MTK_LARB_NR_MAX] = {
+	[0] = {~0, ~0},				/* Region0: larb0/1 (display) */
+	[1] = {0, 0, 0, 0, ~0, 0, 0, ~0},	/* Region1: larb4/7 (vdec/venc) */
+	[2] = {0, 0, ~0, 0, 0, 0, 0, 0,		/* Region2: larb2/9/13/14/16/17/19/20 */
+	       0, ~0, 0, 0, 0, ~0, ~0, 0,
+	       ~0, ~0, 0, ~0, ~0},
+};
 
 static const struct mtk_iommu_iova_region mt8189_multi_dom_apu[] = {
 	{ .iova_base = 0x200000ULL,	.size = SZ_512M},	/* APU SECURE */
@@ -478,6 +573,9 @@ static irqreturn_t mtk_iommu_isr(int irq, void *dev_id)
 	void __iomem *base = bank->base;
 	u64 fault_iova, fault_pa;
 	bool layer, write;
+
+	if (data->plat_data->m4u_plat == M4U_MT6789)
+		atomic_inc(&data->jagar_handoff_fault_seq);
 
 	/* Read error info from registers */
 	int_state = readl_relaxed(base + REG_MMU_FAULT_ST1);
@@ -653,7 +751,8 @@ static int mtk_iommu_config(struct mtk_iommu_data *data, struct device *dev,
 
 static int mtk_iommu_domain_finalise(struct mtk_iommu_domain *dom,
 				     struct mtk_iommu_data *data,
-				     unsigned int region_id)
+				     unsigned int region_id,
+				     bool publish)
 {
 	struct mtk_iommu_domain	*share_dom = data->share_dom;
 	const struct mtk_iommu_iova_region *region;
@@ -689,7 +788,8 @@ static int mtk_iommu_domain_finalise(struct mtk_iommu_domain *dom,
 		return -ENOMEM;
 	}
 
-	data->share_dom = dom;
+	if (publish)
+		data->share_dom = dom;
 
 update_iova_region:
 	/* Update the iova region for this domain */
@@ -702,7 +802,12 @@ update_iova_region:
 
 static struct iommu_domain *mtk_iommu_domain_alloc_paging(struct device *dev)
 {
+	struct mtk_iommu_data *data = dev_iommu_priv_get(dev);
 	struct mtk_iommu_domain *dom;
+	struct mtk_iommu_data *frstdata;
+	unsigned int bankid;
+	int region_id;
+	int ret;
 
 	dom = kzalloc_obj(*dom);
 	if (!dom)
@@ -710,12 +815,224 @@ static struct iommu_domain *mtk_iommu_domain_alloc_paging(struct device *dev)
 	mutex_init(&dom->mutex);
 	dom->domain.pgsize_bitmap = SZ_4K | SZ_64K | SZ_1M | SZ_16M;
 
+	/*
+	 * The IOMMU core installs firmware-preserving direct mappings before it
+	 * attaches a translated domain.  Finalise only Jagar's display-domain
+	 * page table here so those mappings exist before Linux replaces LK's
+	 * live display TTBR.  Every other MT6789 keeps the generic lazy path.
+	 */
+	if (mtk_iommu_is_jagar_handoff(dev)) {
+		region_id = mtk_iommu_get_iova_region_id(dev, data->plat_data);
+		if (region_id < 0) {
+			ret = region_id;
+			goto err_free;
+		}
+		if (region_id) {
+			ret = -EBUSY;
+			goto err_free;
+		}
+
+		bankid = mtk_iommu_get_bank_id(dev, data->plat_data);
+		frstdata = mtk_iommu_get_frst_data(data->hw_list);
+		mutex_lock(&frstdata->mutex);
+		ret = mtk_iommu_domain_finalise(dom, frstdata, region_id, false);
+		mutex_unlock(&frstdata->mutex);
+		if (ret)
+			goto err_free;
+		dom->bank = &data->bank[bankid];
+	}
+
 	return &dom->domain;
+
+err_free:
+	kfree(dom);
+	return ERR_PTR(ret);
 }
 
 static void mtk_iommu_domain_free(struct iommu_domain *domain)
 {
 	kfree(to_mtk_domain(domain));
+}
+
+static void
+mtk_iommu_mt6789_snapshot_regs(struct mtk_iommu_data *data,
+			       struct mtk_iommu_bank_data *bank,
+			       struct mtk_iommu_mt6789_regs *regs)
+{
+	void __iomem *global = data->bank[0].base;
+
+	regs->ttbr = readl(bank->base + REG_MMU_PT_BASE_ADDR);
+	regs->ctrl = readl(global + REG_MMU_CTRL_REG);
+	regs->vld_pa_rng = readl(global + REG_MMU_VLD_PA_RNG);
+	regs->dcm_dis = readl(global + REG_MMU_DCM_DIS);
+	regs->wr_len_ctrl = readl(global + REG_MMU_WR_LEN_CTRL);
+	regs->misc_ctrl = readl(global + REG_MMU_MISC_CTRL);
+	regs->int_control = readl(bank->base + REG_MMU_INT_CONTROL0);
+	regs->int_main_control = readl(bank->base + REG_MMU_INT_MAIN_CONTROL);
+	regs->ivrp = readl(bank->base + REG_MMU_IVRP_PADDR);
+	regs->inv_sel = readl(global + data->plat_data->inv_sel_reg);
+}
+
+static int
+mtk_iommu_mt6789_restore_regs(struct mtk_iommu_data *data,
+			      struct mtk_iommu_bank_data *bank,
+			      const struct mtk_iommu_mt6789_regs *regs)
+{
+	void __iomem *global = data->bank[0].base;
+	bool mismatch;
+
+	/* Quiesce newly enabled fault sources before undoing their setup. */
+	writel(0, bank->base + REG_MMU_INT_CONTROL0);
+	writel(0, bank->base + REG_MMU_INT_MAIN_CONTROL);
+	synchronize_irq(bank->irq);
+	writel(regs->ttbr, bank->base + REG_MMU_PT_BASE_ADDR);
+	writel(regs->ctrl, global + REG_MMU_CTRL_REG);
+	writel(regs->vld_pa_rng, global + REG_MMU_VLD_PA_RNG);
+	writel(regs->dcm_dis, global + REG_MMU_DCM_DIS);
+	writel(regs->wr_len_ctrl, global + REG_MMU_WR_LEN_CTRL);
+	writel(regs->misc_ctrl, global + REG_MMU_MISC_CTRL);
+	writel(regs->ivrp, bank->base + REG_MMU_IVRP_PADDR);
+	mismatch = readl(bank->base + REG_MMU_PT_BASE_ADDR) != regs->ttbr ||
+		readl(global + REG_MMU_CTRL_REG) != regs->ctrl ||
+		readl(global + REG_MMU_VLD_PA_RNG) != regs->vld_pa_rng ||
+		readl(global + REG_MMU_DCM_DIS) != regs->dcm_dis ||
+		readl(global + REG_MMU_WR_LEN_CTRL) != regs->wr_len_ctrl ||
+		readl(global + REG_MMU_MISC_CTRL) != regs->misc_ctrl ||
+		readl(bank->base + REG_MMU_IVRP_PADDR) != regs->ivrp;
+	mtk_iommu_tlb_flush_all(data);
+	writel(regs->inv_sel, global + data->plat_data->inv_sel_reg);
+	mismatch |= readl(global + data->plat_data->inv_sel_reg) !=
+			regs->inv_sel;
+	if (mismatch) {
+		dev_emerg(data->dev,
+			  "failed to restore complete inherited IOMMU state\n");
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int
+mtk_iommu_mt6789_restore_irq_masks(struct mtk_iommu_bank_data *bank,
+				   const struct mtk_iommu_mt6789_regs *regs)
+{
+	writel(regs->int_control, bank->base + REG_MMU_INT_CONTROL0);
+	writel(regs->int_main_control, bank->base + REG_MMU_INT_MAIN_CONTROL);
+	if (readl(bank->base + REG_MMU_INT_CONTROL0) != regs->int_control ||
+	    readl(bank->base + REG_MMU_INT_MAIN_CONTROL) !=
+		regs->int_main_control)
+		return -EIO;
+
+	return 0;
+}
+
+static int
+mtk_iommu_mt6789_handoff_init(struct mtk_iommu_data *data,
+			      struct device *dev,
+			      struct mtk_iommu_domain *dom,
+			      struct mtk_iommu_bank_data *bank)
+{
+	struct device *m4udev = data->dev;
+	struct resource boot_fb, after_fb;
+	struct mtk_iommu_mt6789_regs inherited;
+	resource_size_t iova;
+	phys_addr_t phys;
+	u32 new_ttbr = dom->cfg.arm_v7s_cfg.ttbr;
+	u32 readback;
+	int fault_seq;
+	int restore_ret;
+	int ret;
+
+	ret = mt6789_boot_fb_resource(dev, &boot_fb);
+	if (ret) {
+		dev_err(dev,
+			"refusing IOMMU handoff without valid live LK framebuffer: %d\n",
+			ret);
+		return ret;
+	}
+
+	for (iova = boot_fb.start; iova <= boot_fb.end; iova += SZ_4K) {
+		phys = dom->iop->iova_to_phys(dom->iop, iova);
+		if (phys != iova) {
+			dev_err(dev,
+				"LK framebuffer identity-map mismatch: iova=%pa phys=%pa\n",
+				&iova, &phys);
+			return -ENODEV;
+		}
+	}
+	dev_info(dev, "LK framebuffer identity map verified page-by-page: %pr\n",
+		 &boot_fb);
+
+	ret = pm_runtime_resume_and_get(m4udev);
+	if (ret < 0) {
+		dev_err(m4udev, "pm get fail(%d) in Jagar handoff attach\n", ret);
+		return ret;
+	}
+
+	mtk_iommu_mt6789_snapshot_regs(data, bank, &inherited);
+	fault_seq = atomic_read(&data->jagar_handoff_fault_seq);
+	/* An inherited fault may arrive as soon as the handler is installed. */
+	bank->m4u_dom = dom;
+	ret = devm_request_irq(bank->parent_dev, bank->irq, mtk_iommu_isr, 0,
+			       dev_name(bank->parent_dev), bank);
+	if (ret) {
+		dev_err(bank->parent_dev, "Failed @ IRQ-%d Request\n", bank->irq);
+		bank->m4u_dom = NULL;
+		data->jagar_handoff_pm_held = true;
+		data->jagar_handoff_failed = true;
+		return ret;
+	}
+	mtk_iommu_hw_init(data, bank->id, false);
+
+	writel(new_ttbr, bank->base + REG_MMU_PT_BASE_ADDR);
+	readback = readl(bank->base + REG_MMU_PT_BASE_ADDR);
+	if (readback != new_ttbr) {
+		dev_err(dev, "IOMMU TTBR readback failed: wrote %#x read %#x\n",
+			new_ttbr, readback);
+		ret = -EIO;
+		goto restore_with_irq;
+	}
+	mtk_iommu_tlb_flush_all(data);
+	/* Cover more than one 60 Hz frame before accepting the live snapshot. */
+	msleep(20);
+
+	/* Prove that loading the future translated TTBR did not disturb LK. */
+	ret = mt6789_boot_fb_resource(dev, &after_fb);
+	if (ret || boot_fb.start != after_fb.start ||
+	    boot_fb.end != after_fb.end ||
+	    atomic_read(&data->jagar_handoff_fault_seq) != fault_seq) {
+		dev_err(dev,
+			"live state changed across IOMMU TTBR load: before=%pr after=%pr faults=%d->%d ret=%d\n",
+			&boot_fb, &after_fb, fault_seq,
+			atomic_read(&data->jagar_handoff_fault_seq), ret);
+		if (!ret)
+			ret = -EBUSY;
+		goto restore_with_irq;
+	}
+
+	/*
+	 * LK still owns an active OVL transaction.  Keep bclk on until the DRM
+	 * takeover has replaced that transaction; runtime PM may otherwise gate
+	 * the IOMMU between this attach and the display device-link resume.
+	 */
+	data->jagar_handoff_pm_held = true;
+	data->share_dom = dom;
+	dev_info(dev,
+		 "Jagar IOMMU handoff prepared: TTBR %#x -> %#x, bclk held, OVL live\n",
+		 inherited.ttbr, new_ttbr);
+	return 0;
+
+restore_with_irq:
+	restore_ret = mtk_iommu_mt6789_restore_regs(data, bank, &inherited);
+	devm_free_irq(bank->parent_dev, bank->irq, bank);
+	if (!restore_ret)
+		restore_ret = mtk_iommu_mt6789_restore_irq_masks(bank, &inherited);
+	bank->m4u_dom = NULL;
+	data->jagar_handoff_pm_held = true;
+	data->jagar_handoff_failed = true;
+	if (restore_ret)
+		return restore_ret;
+	return ret;
 }
 
 static int mtk_iommu_attach_device(struct iommu_domain *domain,
@@ -726,12 +1043,18 @@ static int mtk_iommu_attach_device(struct iommu_domain *domain,
 	struct list_head *hw_list = data->hw_list;
 	struct device *m4udev = data->dev;
 	struct mtk_iommu_bank_data *bank;
+	bool jagar_handoff;
 	unsigned int bankid;
 	int ret, region_id;
 
 	region_id = mtk_iommu_get_iova_region_id(dev, data->plat_data);
 	if (region_id < 0)
 		return region_id;
+	jagar_handoff = mtk_iommu_is_jagar_handoff(dev);
+	if (jagar_handoff && region_id) {
+		dev_err(dev, "refusing non-display IOMMU domain during Jagar LK handoff\n");
+		return -EBUSY;
+	}
 
 	bankid = mtk_iommu_get_bank_id(dev, data->plat_data);
 	mutex_lock(&dom->mutex);
@@ -740,7 +1063,7 @@ static int mtk_iommu_attach_device(struct iommu_domain *domain,
 		frstdata = mtk_iommu_get_frst_data(hw_list);
 
 		mutex_lock(&frstdata->mutex);
-		ret = mtk_iommu_domain_finalise(dom, frstdata, region_id);
+		ret = mtk_iommu_domain_finalise(dom, frstdata, region_id, true);
 		mutex_unlock(&frstdata->mutex);
 		if (ret) {
 			mutex_unlock(&dom->mutex);
@@ -752,22 +1075,34 @@ static int mtk_iommu_attach_device(struct iommu_domain *domain,
 
 	mutex_lock(&data->mutex);
 	bank = &data->bank[bankid];
+	if (jagar_handoff && data->jagar_handoff_failed) {
+		dev_err(dev, "refusing retry after failed Jagar IOMMU handoff\n");
+		ret = -EIO;
+		goto err_unlock;
+	}
 	if (!bank->m4u_dom) { /* Initialize the M4U HW for each a BANK */
-		ret = pm_runtime_resume_and_get(m4udev);
-		if (ret < 0) {
-			dev_err(m4udev, "pm get fail(%d) in attach.\n", ret);
-			goto err_unlock;
-		}
+		if (jagar_handoff) {
+			ret = mtk_iommu_mt6789_handoff_init(data, dev, dom, bank);
+			if (ret)
+				goto err_unlock;
+		} else {
+			ret = pm_runtime_resume_and_get(m4udev);
+			if (ret < 0) {
+				dev_err(m4udev, "pm get fail(%d) in attach.\n", ret);
+				goto err_unlock;
+			}
 
-		ret = mtk_iommu_hw_init(data, bankid);
-		if (ret) {
+			ret = mtk_iommu_hw_init(data, bankid, true);
+			if (ret) {
+				pm_runtime_put(m4udev);
+				goto err_unlock;
+			}
+			bank->m4u_dom = dom;
+			writel(dom->cfg.arm_v7s_cfg.ttbr,
+			       bank->base + REG_MMU_PT_BASE_ADDR);
+
 			pm_runtime_put(m4udev);
-			goto err_unlock;
 		}
-		bank->m4u_dom = dom;
-		writel(dom->cfg.arm_v7s_cfg.ttbr, bank->base + REG_MMU_PT_BASE_ADDR);
-
-		pm_runtime_put(m4udev);
 	}
 	mutex_unlock(&data->mutex);
 
@@ -895,11 +1230,19 @@ static struct iommu_device *mtk_iommu_probe_device(struct device *dev)
 	larbid = MTK_M4U_TO_LARB(fwspec->ids[0]);
 	if (larbid >= MTK_LARB_NR_MAX)
 		return ERR_PTR(-EINVAL);
+	if (data->plat_data->probe_larb_mask &&
+	    !(data->plat_data->probe_larb_mask & BIT(larbid)))
+		return ERR_PTR(-ENODEV);
 
 	larbid_msk |= BIT(larbid);
 
 	for (i = 1; i < fwspec->num_ids; i++) {
 		larbidx = MTK_M4U_TO_LARB(fwspec->ids[i]);
+		if (larbidx >= MTK_LARB_NR_MAX)
+			return ERR_PTR(-EINVAL);
+		if (data->plat_data->probe_larb_mask &&
+		    !(data->plat_data->probe_larb_mask & BIT(larbidx)))
+			return ERR_PTR(-ENODEV);
 		if (MTK_IOMMU_HAS_FLAG(data->plat_data, DL_WITH_MULTI_LARB)) {
 			larbid_msk |= BIT(larbidx);
 		} else if (larbid != larbidx) {
@@ -1024,17 +1367,233 @@ static int mtk_iommu_of_xlate(struct device *dev,
 	return iommu_fwspec_add_ids(dev, args->args, 1);
 }
 
+static bool mtk_iommu_is_jagar_handoff(struct device *dev)
+{
+	struct mtk_iommu_data *data = dev_iommu_priv_get(dev);
+	struct device_node *chosen, *root;
+	const char *model;
+	u32 fb_base_h, fb_base_l, vram_size;
+	bool match = false;
+
+	if (data->plat_data->m4u_plat != M4U_MT6789 ||
+	    !of_machine_is_compatible("mediatek,MT6789"))
+		return false;
+
+	root = of_find_node_by_path("/");
+	if (!root)
+		return false;
+	if (of_property_read_string(root, "model", &model) ||
+	    strcmp(model, "MT8781V/NA"))
+		goto out_root;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		goto out_root;
+	if (!of_property_read_u32(chosen, "atag,videolfb-fb_base_h",
+				  &fb_base_h) &&
+	    !of_property_read_u32(chosen, "atag,videolfb-fb_base_l",
+				  &fb_base_l) &&
+	    !of_property_read_u32(chosen, "atag,videolfb-vramSize",
+				  &vram_size) &&
+	    !fb_base_h && fb_base_l == MT6789_JAGAR_FB_BASE &&
+	    vram_size == MT6789_JAGAR_VRAM_SIZE)
+		match = true;
+	of_node_put(chosen);
+
+out_root:
+	of_node_put(root);
+	return match;
+}
+
+static int mt6789_boot_fb_resource(struct device *dev, struct resource *res)
+{
+	struct mtk_iommu_data *data = dev_iommu_priv_get(dev);
+	struct device_node *node;
+	struct resource reserved;
+	void __iomem *regs;
+	resource_size_t slot_size;
+	u64 fetch_size, end;
+	u32 addr, addr_after, con, con_after, datapath, datapath_after;
+	u32 en, en_after, flow, flow_after, fsm, fsm_after;
+	u32 pitch, pitch_lo, pitch_msb, rdma, rdma_after, rdma_dbg;
+	u32 rdma_dbg_after;
+	u32 size, src, src_after;
+	unsigned int height, layer, width;
+	const char *reason = "ok";
+	int ret;
+
+	*res = (struct resource) {};
+	if (!mtk_iommu_is_jagar_handoff(dev))
+		return -ENOENT;
+	if (mtk_iommu_get_iova_region_id(dev, data->plat_data))
+		return -ENOENT;
+
+	node = of_find_compatible_node(NULL, NULL, "mediatek,disp_ovl0");
+	if (!node)
+		return -ENODEV;
+	regs = of_iomap(node, 0);
+	of_node_put(node);
+	if (!regs)
+		return -ENOMEM;
+
+	en = readl(regs + MT6789_OVL_EN);
+	datapath = readl(regs + MT6789_OVL_DATAPATH_CON);
+	src = readl(regs + MT6789_OVL_SRC_CON) & GENMASK(3, 0);
+	flow = readl(regs + MT6789_OVL_FLOW_CTRL_DBG);
+	fsm = flow & MT6789_OVL_FLOW_FSM_MASK;
+	if (!(en & BIT(0)) || hweight32(src) != 1 || !fsm ||
+	    fsm == MT6789_OVL_FLOW_H_W_RST || fsm > BIT(5) ||
+	    (fsm & (fsm - 1))) {
+		reason = "engine-flow";
+		ret = -EBUSY;
+		goto out_log_basic;
+	}
+	layer = __ffs(src);
+
+	rdma = readl(regs + MT6789_OVL_RDMA_CTRL(layer));
+	con = readl(regs + MT6789_OVL_CON(layer));
+	addr = readl(regs + MT6789_OVL_ADDR(layer));
+	size = readl(regs + MT6789_OVL_SRC_SIZE(layer));
+	pitch_msb = readl(regs + MT6789_OVL_PITCH_MSB(layer));
+	pitch_lo = readl(regs + MT6789_OVL_PITCH(layer));
+	width = FIELD_GET(GENMASK(15, 0), size);
+	height = FIELD_GET(GENMASK(31, 16), size);
+	pitch = (FIELD_GET(GENMASK(3, 0), pitch_msb) << 16) |
+		FIELD_GET(GENMASK(15, 0), pitch_lo);
+	rdma_dbg = readl(regs + MT6789_OVL_RDMA_DBG(layer));
+	if (FIELD_GET(MT6789_OVL_RDMA_DBG_WARM_RST, rdma_dbg) !=
+	    MT6789_OVL_RDMA_DBG_IDLE) {
+		reason = "rdma-warm-reset";
+		ret = -EBUSY;
+		goto out_log;
+	}
+	if (!(rdma & MT6789_OVL_RDMA_EN) || (datapath & BIT(4 + layer)) ||
+	    (pitch_msb & MT6789_OVL_PITCH_MSB_2ND_SUBBUF) ||
+	    !width || !height || !pitch || width > 8192 || height > 8192 ||
+	    pitch < width || width != MT6789_JAGAR_FB_WIDTH ||
+	    height != MT6789_JAGAR_FB_HEIGHT ||
+	    pitch != MT6789_JAGAR_FB_PITCH || con != MT6789_JAGAR_OVL_CON ||
+	    (addr != MT6789_JAGAR_FB_BASE &&
+	     addr != MT6789_JAGAR_FB_BASE + MT6789_JAGAR_FB_SLOT_SIZE)) {
+		reason = "layer-geometry";
+		ret = -EBUSY;
+		goto out_log;
+	}
+
+	fetch_size = (u64)pitch * height;
+	slot_size = MT6789_JAGAR_FB_SLOT_SIZE;
+	if (slot_size < fetch_size || slot_size - fetch_size > SZ_1M) {
+		reason = "slot-footprint";
+		ret = -ERANGE;
+		goto out_log;
+	}
+	end = MT6789_JAGAR_FB_BASE + 2 * (u64)slot_size - 1;
+	if (end >= MTK_IOMMU_IOVA_SZ_4G ||
+	    end > MT6789_JAGAR_FB_BASE + MT6789_JAGAR_VRAM_SIZE - 1) {
+		reason = "aperture";
+		ret = -ERANGE;
+		goto out_log;
+	}
+
+	/* Reject a latch that changed while this snapshot was being derived. */
+	en_after = readl(regs + MT6789_OVL_EN);
+	datapath_after = readl(regs + MT6789_OVL_DATAPATH_CON);
+	src_after = readl(regs + MT6789_OVL_SRC_CON) & GENMASK(3, 0);
+	rdma_after = readl(regs + MT6789_OVL_RDMA_CTRL(layer));
+	rdma_dbg_after = readl(regs + MT6789_OVL_RDMA_DBG(layer));
+	if (FIELD_GET(MT6789_OVL_RDMA_DBG_WARM_RST, rdma_dbg_after) !=
+	    MT6789_OVL_RDMA_DBG_IDLE) {
+		reason = "rdma-warm-reset-after";
+		ret = -EBUSY;
+		goto out_log;
+	}
+	flow_after = readl(regs + MT6789_OVL_FLOW_CTRL_DBG);
+	fsm_after = flow_after & MT6789_OVL_FLOW_FSM_MASK;
+	con_after = readl(regs + MT6789_OVL_CON(layer));
+	addr_after = readl(regs + MT6789_OVL_ADDR(layer));
+	if (en_after != en || datapath_after != datapath ||
+	    src_after != src || !(rdma_after & MT6789_OVL_RDMA_EN) ||
+	    con_after != con ||
+	    addr_after != addr ||
+	    readl(regs + MT6789_OVL_SRC_SIZE(layer)) != size ||
+	    readl(regs + MT6789_OVL_PITCH_MSB(layer)) != pitch_msb ||
+	    readl(regs + MT6789_OVL_PITCH(layer)) != pitch_lo ||
+	    !fsm_after || fsm_after == MT6789_OVL_FLOW_H_W_RST ||
+	    fsm_after > BIT(5) || (fsm_after & (fsm_after - 1))) {
+		reason = "unstable-snapshot";
+		ret = -EAGAIN;
+		goto out_log;
+	}
+
+	res->start = MT6789_JAGAR_FB_BASE;
+	res->end = end;
+	res->flags = IORESOURCE_MEM;
+	if (!IS_ALIGNED(resource_size(res), SZ_4K)) {
+		reason = "range-alignment";
+		ret = -EINVAL;
+		goto out_log;
+	}
+
+	node = of_find_compatible_node(NULL, NULL, "mediatek,framebuffer");
+	if (!node) {
+		reason = "reserved-node";
+		ret = -ENODEV;
+		goto out_log;
+	}
+	ret = of_address_to_resource(node, 0, &reserved);
+	of_node_put(node);
+	if (ret) {
+		reason = "reserved-reg";
+		goto out_log;
+	}
+	if (reserved.start != MT6789_JAGAR_FB_BASE ||
+	    res->end > reserved.end) {
+		reason = "reserved-containment";
+		ret = -ERANGE;
+		goto out_log;
+	}
+
+	ret = 0;
+out_log:
+	dev_info(dev,
+		 "LK OVL/IOMMU continuity: en=%#x src=%#x layer=%u flow=%#x rdma=%#x dbg=%#x con=%#x addr=%#x size=%#x pitch=%#x/%#x geom=%ux%u/%u map=%pr reason=%s ret=%d\n",
+		 en, src, layer, flow, rdma, rdma_dbg, con, addr, size,
+		 pitch_msb, pitch_lo, width, height, pitch, res, reason, ret);
+	iounmap(regs);
+	return ret;
+
+out_log_basic:
+	dev_info(dev,
+		 "LK OVL/IOMMU continuity rejected: en=%#x src=%#x flow=%#x reason=%s ret=%d\n",
+		 en, src, flow, reason, ret);
+	iounmap(regs);
+	return ret;
+}
+
 static void mtk_iommu_get_resv_regions(struct device *dev,
 				       struct list_head *head)
 {
 	struct mtk_iommu_data *data = dev_iommu_priv_get(dev);
 	unsigned int regionid = mtk_iommu_get_iova_region_id(dev, data->plat_data), i;
 	const struct mtk_iommu_iova_region *resv, *curdom;
+	struct resource boot_fb;
 	struct iommu_resv_region *region;
 	int prot = IOMMU_WRITE | IOMMU_READ;
+	int ret;
 
 	if ((int)regionid < 0)
 		return;
+
+	ret = mt6789_boot_fb_resource(dev, &boot_fb);
+	if (!ret) {
+		region = iommu_alloc_resv_region(boot_fb.start,
+						 resource_size(&boot_fb), prot,
+						 IOMMU_RESV_DIRECT, GFP_KERNEL);
+		if (!region)
+			return;
+		list_add_tail(&region->list, head);
+	}
+
 	curdom = data->plat_data->iova_region + regionid;
 	for (i = 0; i < data->plat_data->iova_region_nr; i++) {
 		resv = data->plat_data->iova_region + i;
@@ -1075,7 +1634,8 @@ static const struct iommu_ops mtk_iommu_ops = {
 	}
 };
 
-static int mtk_iommu_hw_init(const struct mtk_iommu_data *data, unsigned int bankid)
+static int mtk_iommu_hw_init(const struct mtk_iommu_data *data,
+			     unsigned int bankid, bool request_irq)
 {
 	const struct mtk_iommu_bank_data *bankx = &data->bank[bankid];
 	const struct mtk_iommu_bank_data *bank0 = &data->bank[0];
@@ -1152,7 +1712,8 @@ static int mtk_iommu_hw_init(const struct mtk_iommu_data *data, unsigned int ban
 			 upper_32_bits(data->protect_base);
 	writel_relaxed(regval, bankx->base + REG_MMU_IVRP_PADDR);
 
-	if (devm_request_irq(bankx->parent_dev, bankx->irq, mtk_iommu_isr, 0,
+	if (request_irq &&
+	    devm_request_irq(bankx->parent_dev, bankx->irq, mtk_iommu_isr, 0,
 			     dev_name(bankx->parent_dev), (void *)bankx)) {
 		writel_relaxed(0, bankx->base + REG_MMU_PT_BASE_ADDR);
 		dev_err(bankx->parent_dev, "Failed @ IRQ-%d Request\n", bankx->irq);
@@ -1204,6 +1765,11 @@ static int mtk_iommu_mm_dts_parse(struct device *dev, struct component_match **m
 			ret = -EINVAL;
 			goto err_larbdev_put;
 		}
+		if (data->plat_data->probe_larb_mask &&
+		    !(data->plat_data->probe_larb_mask & BIT(id))) {
+			of_node_put(larbnode);
+			continue;
+		}
 
 		plarbdev = of_find_device_by_node(larbnode);
 		of_node_put(larbnode);
@@ -1218,7 +1784,16 @@ static int mtk_iommu_mm_dts_parse(struct device *dev, struct component_match **m
 		}
 		data->larb_imu[id].dev = &plarbdev->dev;
 
-		if (!plarbdev->dev.driver) {
+		/*
+		 * MT6789's component framework can wait for its display larbs.
+		 * Requiring them to be bound here delays IOMMU registration until
+		 * the late deferred-probe sweep, after OVL has already fallen back
+		 * to direct DMA.  Keep the platform-device reference and let
+		 * component_master_add_with_match() complete when the SMI driver
+		 * registers the larb components.
+		 */
+		if (!plarbdev->dev.driver &&
+		    data->plat_data->m4u_plat != M4U_MT6789) {
 			ret = -EPROBE_DEFER;
 			goto err_larbdev_put;
 		}
@@ -1309,6 +1884,7 @@ static int mtk_iommu_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	data->dev = dev;
 	data->plat_data = of_device_get_match_data(dev);
+	atomic_set(&data->jagar_handoff_fault_seq, 0);
 
 	/* Protect memory. HW will access here while translation fault.*/
 	protect = devm_kcalloc(dev, 2, MTK_PROTECT_PA_ALIGN, GFP_KERNEL);
@@ -1477,13 +2053,17 @@ static void mtk_iommu_remove(struct platform_device *pdev)
 		for (i = 0; i < MTK_LARB_NR_MAX; i++)
 			put_device(data->larb_imu[i].dev);
 	}
-	pm_runtime_disable(&pdev->dev);
 	for (i = 0; i < data->plat_data->banks_num; i++) {
 		bank = &data->bank[i];
 		if (!bank->m4u_dom)
 			continue;
 		devm_free_irq(&pdev->dev, bank->irq, bank);
 	}
+	if (data->jagar_handoff_pm_held) {
+		pm_runtime_put_sync(&pdev->dev);
+		data->jagar_handoff_pm_held = false;
+	}
+	pm_runtime_disable(&pdev->dev);
 }
 
 static int __maybe_unused mtk_iommu_runtime_suspend(struct device *dev)
@@ -1587,6 +2167,82 @@ static const struct mtk_iommu_plat_data mt6779_data = {
 	.iova_region   = single_domain,
 	.iova_region_nr = ARRAY_SIZE(single_domain),
 	.larbid_remap  = {{0}, {1}, {2}, {3}, {5}, {7, 8}, {10}, {9}},
+};
+
+/*
+ * MT6789 / MT8781 multimedia (display) IOMMU at 0x14016000.
+ *
+ * flags: DERIVED from the vendor MT8781 kernel's mt6789_data:
+ *	HAS_SUB_COMM | OUT_ORDER_WR_EN | NOT_STD_AXI_MODE | IOVA_34_EN |
+ *	SHARE_PGTABLE | WR_THROT_EN | HAS_BCLK  (+ vendor-only flags
+ *	GET_DOM_ID_LEGACY / IOMMU_NO_SMCCC / IOMMU_SEC_BK_EN / HAS_SMI_SUB_COMM
+ *	which have no mainline equivalent).
+ *   - HAS_SUB_COMM -> HAS_SUB_COMM_2BITS: the vendor driver decodes the
+ *     sub-common id as F_MMU_INT_ID_SUB_COMM_ID(a) = ((a) >> 7) & 0x3, i.e.
+ *     two bits, which is exactly mainline's HAS_SUB_COMM_2BITS.
+ *   - NOT_STD_AXI_MODE is the vendor spelling of "do not set STD_AXI_MODE",
+ *     so mainline simply omits STD_AXI_MODE here.
+ *   - MTK_IOMMU_TYPE_MM matches the vendor's .iommu_type = MM_IOMMU.
+ *   The resulting set is byte-for-byte the same as mainline's mt6893_data,
+ *   which was translated from the same vendor flag vocabulary.
+ *
+ * DELIBERATE OMISSIONS (both are "off" == the conservative direction):
+ *   - SHARE_PGTABLE is NOT set even though the vendor sets it. Mainline's
+ *     SHARE_PGTABLE requires a non-NULL plat_data->hw_list and only matters
+ *     when two mtk_iommu instances share one page table; MT6789 exposes a
+ *     single MM IOMMU (only iommu@14016000 in the vendor DT), so there is
+ *     nothing to share with and setting it would dereference a NULL hw_list.
+ *   - PGTABLE_PA_35_EN is NOT set. UNVERIFIED either way: the vendor kernel
+ *     predates IO_PGTABLE_QUIRK_ARM_MTK_TTBR_EXT so its absence there is not
+ *     evidence. Leaving it clear keeps the page table itself in 32-bit PA
+ *     space, which is always safe; it does not restrict the 35-bit output
+ *     address of the mappings (cfg.oas is 35 regardless).
+ *
+ * banks_num = 1: the vendor DT does describe four extra bank windows
+ * (0x14017000..0x1401a000, "mediatek,common-disp-iommu-bank1..4"), but they
+ * are driven by vendor-only code via "mediatek,iommu_banks". Using bank0 only
+ * is what mt8186/mt6893 do and is sufficient for every master we bind.
+ */
+static const struct mtk_iommu_plat_data mt6789_data_mm = {
+	.m4u_plat       = M4U_MT6789,
+	.flags          = HAS_BCLK | HAS_SUB_COMM_2BITS | OUT_ORDER_WR_EN |
+			  WR_THROT_EN | IOVA_34_EN | MTK_IOMMU_TYPE_MM,
+	.inv_sel_reg    = REG_MMU_INV_SEL_GEN2,
+	.banks_num      = 1,
+	.banks_enable   = {true},
+	.iova_region    = mt6789_multi_dom,
+	.iova_region_nr = ARRAY_SIZE(mt6789_multi_dom),
+	.iova_region_larb_msk = mt6789_larb_region_msk,
+	/* The legacy firmware handoff currently powers display larbs only. */
+	.probe_larb_mask = BIT(0) | BIT(1),
+	/*
+	 * PARTIALLY GUESSED. larbid_remap is used *only* to pretty-print the
+	 * larb id in a translation-fault message (mtk_iommu_isr()); a wrong
+	 * entry mis-labels a fault log, it cannot cause a fault or a hang.
+	 *
+	 * Both the vendor MT8781 kernel and the out-of-tree MT6789 mainline
+	 * port leave this table empty, so there is no authoritative source.
+	 * What is here:
+	 *  - {0} and {1}: REQUIRED by the display path (larb0 -> 0,
+	 *    larb1 -> 1) and consistent with every MTK SoC of this generation.
+	 *  - {4}, {7}, {2}: same common-port order as mt6893/mt8186; larb5 does
+	 *    not exist on MT6789 so mt6893's {4, 5} becomes {4}.
+	 *  - {9, ..., 20}: GUESS, but corroborated - the vendor DT chains
+	 *    larb9 -> img0_sub_comm -> img1_sub_comm and larb20 -> ipe_sub_comm
+	 *    -> img1_sub_comm, i.e. one common port fanning out to both, and
+	 *    mt6893 puts 9 and 20 at the same sub-common offsets. larb11 does
+	 *    not exist on MT6789; larb19 is listed in the port header but has
+	 *    no DT node, its sub-common offset is a guess.
+	 *  - {_, 14, 16} and {_, 13, _, 17}: corroborated by the vendor DT -
+	 *    cam_smi_3x1_sub_comm1 feeds larb14+larb16 and cam_smi_4x1_sub_comm0
+	 *    feeds larb13+larb17, matching mt6893/mt8186 offsets exactly.
+	 * To confirm: trigger a translation fault on a known master and check
+	 * the larb id printed by mtk_iommu_isr().
+	 */
+	.larbid_remap   = {{0}, {1}, {4}, {7}, {2},
+			   {9, MTK_INVALID_LARBID, 19, 20},
+			   {MTK_INVALID_LARBID, 14, 16},
+			   {MTK_INVALID_LARBID, 13, MTK_INVALID_LARBID, 17}},
 };
 
 static const struct mtk_iommu_plat_data mt6795_data = {
@@ -1902,6 +2558,7 @@ static const struct mtk_iommu_plat_data mt8365_data = {
 static const struct of_device_id mtk_iommu_of_ids[] = {
 	{ .compatible = "mediatek,mt2712-m4u", .data = &mt2712_data},
 	{ .compatible = "mediatek,mt6779-m4u", .data = &mt6779_data},
+	{ .compatible = "mediatek,mt6789-disp-iommu", .data = &mt6789_data_mm},
 	{ .compatible = "mediatek,mt6795-m4u", .data = &mt6795_data},
 	{ .compatible = "mediatek,mt6893-iommu-mm", .data = &mt6893_data},
 	{ .compatible = "mediatek,mt8167-m4u", .data = &mt8167_data},

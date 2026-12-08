@@ -14,6 +14,7 @@
 #include <linux/soc/mediatek/mtk-mmsys.h>
 
 #include "mtk-mmsys.h"
+#include "mt6789-mmsys.h"
 #include "mt8167-mmsys.h"
 #include "mt8173-mmsys.h"
 #include "mt8183-mmsys.h"
@@ -39,6 +40,15 @@ static const struct mtk_mmsys_driver_data mt2712_mmsys_driver_data = {
 
 static const struct mtk_mmsys_driver_data mt6779_mmsys_driver_data = {
 	.clk_driver = "clk-mt6779-mm",
+};
+
+static const struct mtk_mmsys_driver_data mt6789_mmsys_driver_data = {
+	.clk_driver = "clk-mt6789-mm",
+	.routes = mmsys_mt6789_routing_table,
+	.num_routes = ARRAY_SIZE(mmsys_mt6789_routing_table),
+	/* donor used MT8183_MMSYS_SW0_RST_B (0x140); MT6789 is 0x160 */
+	.sw0_rst_offset = MT6789_MMSYS_SW0_RST_B,
+	.num_resets = 32,
 };
 
 static const struct mtk_mmsys_driver_data mt6795_mmsys_driver_data = {
@@ -158,6 +168,8 @@ struct mtk_mmsys {
 	spinlock_t lock; /* protects mmsys_sw_rst_b reg */
 	struct reset_controller_dev rcdev;
 	struct cmdq_client_reg cmdq_base;
+	u32 handoff_idle_route[7];
+	bool handoff_idle_proven;
 };
 
 static void mtk_mmsys_update_bits(struct mtk_mmsys *mmsys, u32 offset, u32 mask, u32 val,
@@ -214,6 +226,156 @@ void mtk_mmsys_ddp_disconnect(struct device *dev,
 			mtk_mmsys_update_bits(mmsys, routes[i].addr, routes[i].mask, 0, NULL);
 }
 EXPORT_SYMBOL_GPL(mtk_mmsys_ddp_disconnect);
+
+void mtk_mmsys_ddp_handoff_dump(struct device *dev, const char *stage)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+
+	if (mmsys->data != &mt6789_mmsys_driver_data)
+		return;
+
+	dev_err(dev,
+		"handoff %s: valid=%#x/%#x ready=%#x/%#x greq=%#x/%#x route=%#x/%#x/%#x/%#x/%#x/%#x/%#x\n",
+		stage,
+		readl(mmsys->regs + MT6789_MMSYS_DL_VALID0),
+		readl(mmsys->regs + MT6789_MMSYS_DL_VALID1),
+		readl(mmsys->regs + MT6789_MMSYS_DL_READY0),
+		readl(mmsys->regs + MT6789_MMSYS_DL_READY1),
+		readl(mmsys->regs + MT6789_MMSYS_SMI_LARB0_GREQ),
+		readl(mmsys->regs + MT6789_MMSYS_SMI_LARB1_GREQ),
+		readl(mmsys->regs + MT6789_MMSYS_OVL_CON),
+		readl(mmsys->regs + MT6789_DISP_OVL0_MOUT),
+		readl(mmsys->regs + MT6789_DISP_RDMA0_SEL_IN),
+		readl(mmsys->regs + MT6789_DISP_RDMA0_RSZ0_SOUT),
+		readl(mmsys->regs + MT6789_DISP_DITHER0_MOUT),
+		readl(mmsys->regs + MT6789_DISP_DSC0_MOUT),
+		readl(mmsys->regs + MT6789_DISP_DSI0_SEL_IN));
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_ddp_handoff_dump);
+
+int mtk_mmsys_ddp_handoff_wait_idle(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+	u64 deadline = ktime_get_ns() + 100 * NSEC_PER_MSEC;
+	u64 stable_since = 0;
+	u32 route[7];
+	u32 valid0, valid1, greq0, greq1;
+
+	if (mmsys->data != &mt6789_mmsys_driver_data)
+		return -EOPNOTSUPP;
+	mmsys->handoff_idle_proven = false;
+	route[0] = readl(mmsys->regs + MT6789_MMSYS_OVL_CON);
+	route[1] = readl(mmsys->regs + MT6789_DISP_OVL0_MOUT);
+	route[2] = readl(mmsys->regs + MT6789_DISP_RDMA0_SEL_IN);
+	route[3] = readl(mmsys->regs + MT6789_DISP_RDMA0_RSZ0_SOUT);
+	route[4] = readl(mmsys->regs + MT6789_DISP_DITHER0_MOUT);
+	route[5] = readl(mmsys->regs + MT6789_DISP_DSC0_MOUT);
+	route[6] = readl(mmsys->regs + MT6789_DISP_DSI0_SEL_IN);
+
+	for (;;) {
+		u64 now = ktime_get_ns();
+
+		valid0 = readl(mmsys->regs + MT6789_MMSYS_DL_VALID0);
+		valid1 = readl(mmsys->regs + MT6789_MMSYS_DL_VALID1);
+		greq0 = readl(mmsys->regs + MT6789_MMSYS_SMI_LARB0_GREQ);
+		greq1 = readl(mmsys->regs + MT6789_MMSYS_SMI_LARB1_GREQ);
+		if (valid0 || valid1 || greq0 || greq1 ||
+		    readl(mmsys->regs + MT6789_MMSYS_OVL_CON) != route[0] ||
+		    readl(mmsys->regs + MT6789_DISP_OVL0_MOUT) != route[1] ||
+		    readl(mmsys->regs + MT6789_DISP_RDMA0_SEL_IN) != route[2] ||
+		    readl(mmsys->regs + MT6789_DISP_RDMA0_RSZ0_SOUT) != route[3] ||
+		    readl(mmsys->regs + MT6789_DISP_DITHER0_MOUT) != route[4] ||
+		    readl(mmsys->regs + MT6789_DISP_DSC0_MOUT) != route[5] ||
+		    readl(mmsys->regs + MT6789_DISP_DSI0_SEL_IN) != route[6]) {
+			stable_since = 0;
+		} else if (!stable_since) {
+			stable_since = now;
+			dev_info(dev, "MMSYS idle proof start: t=%llu\n",
+				 (unsigned long long)now);
+		} else if (now - stable_since >= 20 * NSEC_PER_MSEC) {
+			dev_info(dev, "MMSYS idle proof complete: t=%llu\n",
+				 (unsigned long long)now);
+			memcpy(mmsys->handoff_idle_route, route,
+			       sizeof(mmsys->handoff_idle_route));
+			mmsys->handoff_idle_proven = true;
+			return 0;
+		}
+		if (now >= deadline)
+			break;
+		usleep_range(100, 200);
+	}
+
+	mtk_mmsys_ddp_handoff_dump(dev, "idle-proof-failed");
+	return -EBUSY;
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_ddp_handoff_wait_idle);
+
+int mtk_mmsys_ddp_handoff_validate_idle(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+	u32 route[7];
+	u32 valid0, valid1, greq0, greq1;
+
+	if (mmsys->data != &mt6789_mmsys_driver_data)
+		return -EOPNOTSUPP;
+	valid0 = readl(mmsys->regs + MT6789_MMSYS_DL_VALID0);
+	valid1 = readl(mmsys->regs + MT6789_MMSYS_DL_VALID1);
+	greq0 = readl(mmsys->regs + MT6789_MMSYS_SMI_LARB0_GREQ);
+	greq1 = readl(mmsys->regs + MT6789_MMSYS_SMI_LARB1_GREQ);
+	route[0] = readl(mmsys->regs + MT6789_MMSYS_OVL_CON);
+	route[1] = readl(mmsys->regs + MT6789_DISP_OVL0_MOUT);
+	route[2] = readl(mmsys->regs + MT6789_DISP_RDMA0_SEL_IN);
+	route[3] = readl(mmsys->regs + MT6789_DISP_RDMA0_RSZ0_SOUT);
+	route[4] = readl(mmsys->regs + MT6789_DISP_DITHER0_MOUT);
+	route[5] = readl(mmsys->regs + MT6789_DISP_DSC0_MOUT);
+	route[6] = readl(mmsys->regs + MT6789_DISP_DSI0_SEL_IN);
+	if (!mmsys->handoff_idle_proven || valid0 || valid1 || greq0 || greq1 ||
+	    memcmp(mmsys->handoff_idle_route, route, sizeof(route))) {
+		mtk_mmsys_ddp_handoff_dump(dev, "idle-revalidation-failed");
+		return -EBUSY;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_ddp_handoff_validate_idle);
+
+int mtk_mmsys_ddp_handoff_validate(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+	u32 ovl_con, ovl_mout, rdma_in, rdma_out;
+	u32 dither_mout, dsc_mout, dsi_in;
+
+	if (mmsys->data != &mt6789_mmsys_driver_data)
+		return -EOPNOTSUPP;
+
+	ovl_con = readl(mmsys->regs + MT6789_MMSYS_OVL_CON);
+	ovl_mout = readl(mmsys->regs + MT6789_DISP_OVL0_MOUT);
+	rdma_in = readl(mmsys->regs + MT6789_DISP_RDMA0_SEL_IN);
+	rdma_out = readl(mmsys->regs + MT6789_DISP_RDMA0_RSZ0_SOUT);
+	dither_mout = readl(mmsys->regs + MT6789_DISP_DITHER0_MOUT);
+	dsc_mout = readl(mmsys->regs + MT6789_DISP_DSC0_MOUT);
+	dsi_in = readl(mmsys->regs + MT6789_DISP_DSI0_SEL_IN);
+
+	if ((ovl_con & MT6789_MMSYS_OVL_CON_MASK) ==
+		    MT6789_MMSYS_OVL_CON_OVL0_GO_BLEND &&
+	    (ovl_mout & MT6789_DISP_OVL_MOUT_MASK) ==
+		    MT6789_DISP_OVL_MOUT_TO_RDMA0 &&
+	    (rdma_in & MT6789_DISP_RDMA0_FROM_MASK) ==
+		    MT6789_DISP_RDMA0_FROM_OVL0 &&
+	    (rdma_out & MT6789_DISP_RDMA0_RSZ0_MASK) ==
+		    MT6789_DISP_RDMA0_RSZ0_SOUT_TO_COLOR0 &&
+	    (dither_mout & MT6789_DISP_DITHER0_MOUT_MASK) ==
+		    MT6789_DISP_DITHER0_MOUT_TO_DSC0 &&
+	    (dsc_mout & MT6789_DISP_DSC0_MOUT_MASK) ==
+		    MT6789_DISP_DSC0_MOUT_TO_DSI0 &&
+	    (dsi_in & MT6789_DISP_DSI0_FROM_MASK) ==
+		    MT6789_DISP_DSI0_FROM_DSC0)
+		return 0;
+
+	mtk_mmsys_ddp_handoff_dump(dev, "route-readback-failed");
+	return -EIO;
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_ddp_handoff_validate);
 
 void mtk_mmsys_merge_async_config(struct device *dev, int idx, int width, int height,
 				  struct cmdq_pkt *cmdq_pkt)
@@ -461,6 +623,7 @@ static const struct of_device_id of_match_mtk_mmsys[] = {
 	{ .compatible = "mediatek,mt2701-mmsys", .data = &mt2701_mmsys_driver_data },
 	{ .compatible = "mediatek,mt2712-mmsys", .data = &mt2712_mmsys_driver_data },
 	{ .compatible = "mediatek,mt6779-mmsys", .data = &mt6779_mmsys_driver_data },
+	{ .compatible = "mediatek,mt6789-mmsys", .data = &mt6789_mmsys_driver_data },
 	{ .compatible = "mediatek,mt6795-mmsys", .data = &mt6795_mmsys_driver_data },
 	{ .compatible = "mediatek,mt6797-mmsys", .data = &mt6797_mmsys_driver_data },
 	{ .compatible = "mediatek,mt8167-mmsys", .data = &mt8167_mmsys_driver_data },

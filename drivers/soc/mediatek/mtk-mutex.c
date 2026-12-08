@@ -26,6 +26,7 @@
 #define DISP_REG_MUTEX_EN(n)			(0x20 + 0x20 * (n))
 #define DISP_REG_MUTEX(n)			(0x24 + 0x20 * (n))
 #define DISP_REG_MUTEX_RST(n)			(0x28 + 0x20 * (n))
+#define DISP_REG_MUTEX_CFG			0x08
 /*
  * Some SoCs may have multiple MUTEX_MOD registers as more than 32 mods
  * are present, hence requiring multiple 32-bits registers.
@@ -65,6 +66,21 @@
 #define MT8186_MUTEX_SOF_DPI0			2
 #define MT8186_MUTEX_EOF_DSI0			(MT8186_MUTEX_SOF_DSI0 << 6)
 #define MT8186_MUTEX_EOF_DPI0			(MT8186_MUTEX_SOF_DPI0 << 6)
+
+#define MT6789_MUTEX_MOD_DISP_OVL0		0
+#define MT6789_MUTEX_MOD_DISP_OVL0_2L		1
+#define MT6789_MUTEX_MOD_DISP_RDMA0		2
+#define MT6789_MUTEX_MOD_DISP_RSZ0		3
+#define MT6789_MUTEX_MOD_DISP_COLOR0		4
+#define MT6789_MUTEX_MOD_DISP_CCORR0		5
+#define MT6789_MUTEX_MOD_DISP_AAL0		7
+#define MT6789_MUTEX_MOD_DISP_GAMMA0		8
+#define MT6789_MUTEX_MOD_DISP_POSTMASK0		9
+#define MT6789_MUTEX_MOD_DISP_DITHER0		10
+#define MT6789_MUTEX_MOD_DISP_DSC_WRAP0_CORE0	13
+#define MT6789_MUTEX_MOD_DISP_DSI0		14
+#define MT6789_MUTEX_MOD_DISP_WDMA0		15
+#define MT6789_MUTEX_MOD_DISP_PWM0		16
 
 #define MT8167_MUTEX_MOD_DISP_PWM		1
 #define MT8167_MUTEX_MOD_DISP_OVL0		6
@@ -333,6 +349,11 @@
 struct mtk_mutex {
 	u8 id;
 	bool claimed;
+	bool handoff_disabled;
+	u32 handoff_mod0;
+	u32 handoff_mod1;
+	u32 handoff_sof;
+	u32 handoff_cfg;
 };
 
 enum mtk_mutex_sof_id {
@@ -356,6 +377,7 @@ struct mtk_mutex_data {
 	const u16 mutex_mod1_reg;
 	const u16 mutex_sof_reg;
 	const bool no_clk;
+	const bool output_in_mod;
 };
 
 struct mtk_mutex_ctx {
@@ -754,6 +776,35 @@ static const struct mtk_mutex_data mt6795_mutex_driver_data = {
 	.mutex_sof_reg = MT2701_MUTEX0_SOF0,
 };
 
+static const u8 mt6789_mutex_mod[DDP_COMPONENT_ID_MAX] = {
+	[DDP_COMPONENT_AAL0] = MT6789_MUTEX_MOD_DISP_AAL0,
+	[DDP_COMPONENT_CCORR] = MT6789_MUTEX_MOD_DISP_CCORR0,
+	[DDP_COMPONENT_COLOR0] = MT6789_MUTEX_MOD_DISP_COLOR0,
+	[DDP_COMPONENT_DITHER0] = MT6789_MUTEX_MOD_DISP_DITHER0,
+	[DDP_COMPONENT_DSC0] = MT6789_MUTEX_MOD_DISP_DSC_WRAP0_CORE0,
+	[DDP_COMPONENT_DSI0] = MT6789_MUTEX_MOD_DISP_DSI0,
+	[DDP_COMPONENT_GAMMA] = MT6789_MUTEX_MOD_DISP_GAMMA0,
+	[DDP_COMPONENT_OVL0] = MT6789_MUTEX_MOD_DISP_OVL0,
+	[DDP_COMPONENT_OVL_2L0] = MT6789_MUTEX_MOD_DISP_OVL0_2L,
+	[DDP_COMPONENT_POSTMASK0] = MT6789_MUTEX_MOD_DISP_POSTMASK0,
+	[DDP_COMPONENT_PWM0] = MT6789_MUTEX_MOD_DISP_PWM0,
+	[DDP_COMPONENT_RDMA0] = MT6789_MUTEX_MOD_DISP_RDMA0,
+	[DDP_COMPONENT_WDMA0] = MT6789_MUTEX_MOD_DISP_WDMA0,
+};
+
+static const u16 mt6789_mutex_sof[DDP_MUTEX_SOF_MAX] = {
+	[MUTEX_SOF_SINGLE_MODE] = MUTEX_SOF_SINGLE_MODE,
+	[MUTEX_SOF_DSI0] = MUTEX_SOF_DSI0 | MT8183_MUTEX_EOF_DSI0,
+};
+
+static const struct mtk_mutex_data mt6789_mutex_driver_data = {
+	.mutex_mod = mt6789_mutex_mod,
+	.mutex_sof = mt6789_mutex_sof,
+	.mutex_mod_reg = MT8183_MUTEX0_MOD0,
+	.mutex_sof_reg = MT8183_MUTEX0_SOF0,
+	.output_in_mod = true,
+};
+
 static const struct mtk_mutex_data mt8167_mutex_driver_data = {
 	.mutex_mod = mt8167_mutex_mod,
 	.mutex_sof = mt8167_mutex_sof,
@@ -848,6 +899,9 @@ static const struct mtk_mutex_data mt8365_mutex_driver_data = {
 struct mtk_mutex *mtk_mutex_get(struct device *dev)
 {
 	struct mtk_mutex_ctx *mtx = dev_get_drvdata(dev);
+
+	if (!mtx)
+		return ERR_PTR(-EPROBE_DEFER);
 	int i;
 
 	for (i = 0; i < MTK_MUTEX_MAX_HANDLES; i++)
@@ -985,6 +1039,20 @@ void mtk_mutex_enable(struct mtk_mutex *mutex)
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_enable);
 
+int mtk_mutex_enable_sync(struct mtk_mutex *mutex)
+{
+	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+						 mutex[mutex->id]);
+	u32 val;
+
+	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+
+	writel(1, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
+	return readl_poll_timeout(mtx->regs + DISP_REG_MUTEX_EN(mutex->id),
+				  val, val & 1, 1, 1000);
+}
+EXPORT_SYMBOL_GPL(mtk_mutex_enable_sync);
+
 int mtk_mutex_enable_by_cmdq(struct mtk_mutex *mutex, void *pkt)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
@@ -1015,6 +1083,182 @@ void mtk_mutex_disable(struct mtk_mutex *mutex)
 	writel(0, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_disable);
+
+int mtk_mutex_disable_sync(struct mtk_mutex *mutex)
+{
+	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+						 mutex[mutex->id]);
+	u32 cfg, mod0, mod1 = 0, sof, val;
+
+	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+
+	mutex->handoff_disabled = false;
+	cfg = readl(mtx->regs + DISP_REG_MUTEX_CFG);
+	mod0 = readl(mtx->regs + DISP_REG_MUTEX_MOD(mtx, 0, mutex->id));
+	if (mtx->data->mutex_mod1_reg)
+		mod1 = readl(mtx->regs +
+			     DISP_REG_MUTEX_MOD(mtx, 32, mutex->id));
+	sof = readl(mtx->regs +
+		    DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg, mutex->id));
+	writel(0, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
+	if (readl_poll_timeout(mtx->regs + DISP_REG_MUTEX_EN(mutex->id),
+			       val, !(val & 1), 1, 1000))
+		return -ETIMEDOUT;
+	usleep_range(1000, 2000);
+	if (readl(mtx->regs + DISP_REG_MUTEX_EN(mutex->id)) ||
+	    readl(mtx->regs + DISP_REG_MUTEX_RST(mutex->id)) ||
+	    readl(mtx->regs + DISP_REG_MUTEX_CFG) != cfg ||
+	    readl(mtx->regs + DISP_REG_MUTEX_MOD(mtx, 0, mutex->id)) != mod0 ||
+	    (mtx->data->mutex_mod1_reg &&
+	     readl(mtx->regs + DISP_REG_MUTEX_MOD(mtx, 32, mutex->id)) != mod1) ||
+	    readl(mtx->regs +
+		  DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg, mutex->id)) != sof)
+		return -EIO;
+	dev_info(mtx->dev,
+		 "mutex%u disabled stable: t=%llu cfg=%#x mod=%#x/%#x sof=%#x\n",
+		 mutex->id, (unsigned long long)ktime_get_ns(), cfg, mod0, mod1,
+		 sof);
+	mutex->handoff_cfg = cfg;
+	mutex->handoff_mod0 = mod0;
+	mutex->handoff_mod1 = mod1;
+	mutex->handoff_sof = sof;
+	mutex->handoff_disabled = true;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_mutex_disable_sync);
+
+int mtk_mutex_validate_disabled(struct mtk_mutex *mutex)
+{
+	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+						 mutex[mutex->id]);
+	u32 mod1 = 0;
+
+	if (mtx->data->mutex_mod1_reg)
+		mod1 = readl(mtx->regs +
+			     DISP_REG_MUTEX_MOD(mtx, 32, mutex->id));
+	if (!mutex->handoff_disabled ||
+	    readl(mtx->regs + DISP_REG_MUTEX_EN(mutex->id)) ||
+	    readl(mtx->regs + DISP_REG_MUTEX_RST(mutex->id)) ||
+	    readl(mtx->regs + DISP_REG_MUTEX_CFG) != mutex->handoff_cfg ||
+	    readl(mtx->regs + DISP_REG_MUTEX_MOD(mtx, 0, mutex->id)) !=
+		    mutex->handoff_mod0 ||
+	    mod1 != mutex->handoff_mod1 ||
+	    readl(mtx->regs +
+		  DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg, mutex->id)) !=
+		    mutex->handoff_sof)
+		return -EIO;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_mutex_validate_disabled);
+
+int mtk_mutex_configure(struct mtk_mutex *mutex,
+			const enum mtk_ddp_comp_id *components,
+			unsigned int component_count)
+{
+	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+						 mutex[mutex->id]);
+	u32 mod[2] = { 0, 0 };
+	u32 sof = mtx->data->mutex_sof[MUTEX_SOF_SINGLE_MODE];
+	unsigned int i;
+	u32 val;
+
+	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+
+	if ((component_count && !components) ||
+	    component_count > DDP_COMPONENT_ID_MAX)
+		return -EINVAL;
+	if (readl(mtx->regs + DISP_REG_MUTEX_EN(mutex->id)) & 1)
+		return -EBUSY;
+	if (mtx->data->output_in_mod) {
+		writel(0, mtx->regs + DISP_REG_MUTEX_CFG);
+		if (readl(mtx->regs + DISP_REG_MUTEX_CFG))
+			return -EIO;
+	}
+
+	for (i = 0; i < component_count; i++) {
+		enum mtk_ddp_comp_id id = components[i];
+		unsigned int mod_id;
+		unsigned int sof_id = MUTEX_SOF_SINGLE_MODE;
+		bool output = true;
+
+		switch (id) {
+		case DDP_COMPONENT_DSI0:
+		case DDP_COMPONENT_DSI1:
+			sof_id = MUTEX_SOF_DSI0;
+			break;
+		case DDP_COMPONENT_DSI2:
+			sof_id = MUTEX_SOF_DSI2;
+			break;
+		case DDP_COMPONENT_DSI3:
+			sof_id = MUTEX_SOF_DSI3;
+			break;
+		case DDP_COMPONENT_DPI0:
+			sof_id = MUTEX_SOF_DPI0;
+			break;
+		case DDP_COMPONENT_DPI1:
+			sof_id = MUTEX_SOF_DPI1;
+			break;
+		case DDP_COMPONENT_DP_INTF0:
+			sof_id = MUTEX_SOF_DP_INTF0;
+			break;
+		case DDP_COMPONENT_DP_INTF1:
+			sof_id = MUTEX_SOF_DP_INTF1;
+			break;
+		default:
+			output = false;
+			break;
+		}
+
+		if (output) {
+			sof = mtx->data->mutex_sof[sof_id];
+			if (!mtx->data->output_in_mod)
+				continue;
+		}
+
+		if (id >= DDP_COMPONENT_ID_MAX)
+			return -EINVAL;
+		mod_id = mtx->data->mutex_mod[id];
+		if (mod_id >= 32 && !mtx->data->mutex_mod1_reg)
+			return -EINVAL;
+		mod[mod_id / 32] |= BIT(mod_id % 32);
+	}
+
+	writel(mod[0], mtx->regs +
+	       DISP_REG_MUTEX_MOD(mtx, 0, mutex->id));
+	if (mtx->data->mutex_mod1_reg)
+		writel(mod[1], mtx->regs +
+		       DISP_REG_MUTEX_MOD(mtx, 32, mutex->id));
+	writel(sof, mtx->regs +
+	       DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg, mutex->id));
+
+	val = readl(mtx->regs + DISP_REG_MUTEX_MOD(mtx, 0, mutex->id));
+	if (val != mod[0])
+		goto mismatch;
+	if (mtx->data->mutex_mod1_reg) {
+		val = readl(mtx->regs + DISP_REG_MUTEX_MOD(mtx, 32, mutex->id));
+		if (val != mod[1])
+			goto mismatch;
+	}
+	val = readl(mtx->regs +
+		    DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg, mutex->id));
+	if (val != sof)
+		goto mismatch;
+
+	return 0;
+
+mismatch:
+	dev_err(mtx->dev,
+		"mutex%u configuration readback mismatch: mod0=%#x expected=%#x sof=%#x expected=%#x\n",
+		mutex->id,
+		readl(mtx->regs + DISP_REG_MUTEX_MOD(mtx, 0, mutex->id)),
+		mod[0],
+		readl(mtx->regs +
+		      DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg, mutex->id)),
+		sof);
+	return -EIO;
+}
+EXPORT_SYMBOL_GPL(mtk_mutex_configure);
 
 void mtk_mutex_acquire(struct mtk_mutex *mutex)
 {
@@ -1134,6 +1378,7 @@ static const struct of_device_id mutex_driver_dt_match[] = {
 	{ .compatible = "mediatek,mt2701-disp-mutex", .data = &mt2701_mutex_driver_data },
 	{ .compatible = "mediatek,mt2712-disp-mutex", .data = &mt2712_mutex_driver_data },
 	{ .compatible = "mediatek,mt6795-disp-mutex", .data = &mt6795_mutex_driver_data },
+	{ .compatible = "mediatek,mt6789-disp-mutex", .data = &mt6789_mutex_driver_data },
 	{ .compatible = "mediatek,mt8167-disp-mutex", .data = &mt8167_mutex_driver_data },
 	{ .compatible = "mediatek,mt8173-disp-mutex", .data = &mt8173_mutex_driver_data },
 	{ .compatible = "mediatek,mt8183-disp-mutex", .data = &mt8183_mutex_driver_data },
