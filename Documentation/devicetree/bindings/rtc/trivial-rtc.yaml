@@ -98,6 +98,8 @@ properties:
 
   start-year: true
 
+  wakeup-source: true
+
 required:
   - compatible
   - reg
