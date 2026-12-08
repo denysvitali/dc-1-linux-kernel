@@ -37,6 +37,16 @@
 #define DRIVER_MAJOR 1
 #define DRIVER_MINOR 0
 
+static bool jagar_skip_drm_client;
+module_param(jagar_skip_drm_client, bool, 0644);
+MODULE_PARM_DESC(jagar_skip_drm_client,
+		 "Request skipping DRM client setup during master bind");
+
+static bool jagar_drm_client_skipped;
+module_param(jagar_drm_client_skipped, bool, 0444);
+MODULE_PARM_DESC(jagar_drm_client_skipped,
+		 "Whether DRM client setup was skipped during master bind");
+
 static const struct drm_mode_config_helper_funcs mtk_drm_mode_config_helpers = {
 	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
 };
@@ -120,6 +130,28 @@ static unsigned int mt8167_mtk_ddp_main[] = {
 	DDP_COMPONENT_DITHER0,
 	DDP_COMPONENT_RDMA0,
 	DDP_COMPONENT_DSI0,
+};
+
+/*
+ * MT6789 display path. NOTE the donor port had DDP_COMPONENT_DRM_OVL_ADAPTOR at
+ * the head of this list, but MT6789 has no ovl_adaptor hardware (no ethdr /
+ * merge / padding / mdp_rdma nodes exist for it). Leaving it in makes
+ * mtk_drm_kms_init() register a spurious "mediatek-disp-ovl-adaptor" platform
+ * device, add it to the component match, and displaces OVL0 from the head of
+ * the path -- so it is deliberately omitted here.
+ */
+static const unsigned int mt6789_mtk_ddp_main[] = {
+	/* Production MP path: preserve grayscale CCORR and feed DSC from DITHER. */
+	DDP_COMPONENT_OVL0,
+	DDP_COMPONENT_RDMA0,
+	DDP_COMPONENT_COLOR0,
+	DDP_COMPONENT_CCORR,
+	DDP_COMPONENT_AAL0,
+	DDP_COMPONENT_GAMMA,
+	DDP_COMPONENT_POSTMASK0,
+	DDP_COMPONENT_DITHER0,
+	DDP_COMPONENT_DSC0,
+	DDP_COMPONENT_DSI0
 };
 
 static const unsigned int mt8173_mtk_ddp_main[] = {
@@ -259,6 +291,14 @@ static const struct mtk_mmsys_driver_data mt2712_mmsys_driver_data = {
 	.mmsys_dev_num = 1,
 };
 
+static const struct mtk_mmsys_driver_data mt6789_mmsys_driver_data = {
+	.main_path = mt6789_mtk_ddp_main,
+	.main_len = ARRAY_SIZE(mt6789_mtk_ddp_main),
+	/* DSI0 is the fixed path tail; a conn_route would append it twice. */
+	.quiesce_mutex_first = true,
+	.mmsys_dev_num = 1,
+};
+
 static const struct mtk_mmsys_driver_data mt8167_mmsys_driver_data = {
 	.main_path = mt8167_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt8167_mtk_ddp_main),
@@ -338,6 +378,8 @@ static const struct of_device_id mtk_drm_of_ids[] = {
 	  .data = &mt7623_mmsys_driver_data},
 	{ .compatible = "mediatek,mt2712-mmsys",
 	  .data = &mt2712_mmsys_driver_data},
+	{ .compatible = "mediatek,mt6789-mmsys",
+	  .data = &mt6789_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8167-mmsys",
 	  .data = &mt8167_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8173-mmsys",
@@ -568,6 +610,7 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 
 	drm_dev_set_dma_dev(drm, dma_dev);
 
+
 	/*
 	 * Configure the DMA segment size to make sure we get contiguous IOVA
 	 * when importing PRIME buffers.
@@ -665,7 +708,12 @@ static int mtk_drm_bind(struct device *dev)
 	if (ret < 0)
 		goto err_deinit;
 
-	drm_client_setup(drm, NULL);
+	if (jagar_skip_drm_client) {
+		jagar_drm_client_skipped = true;
+		dev_info(dev, "skipped DRM client setup\n");
+	} else {
+		drm_client_setup(drm, NULL);
+	}
 
 	return 0;
 
@@ -703,6 +751,20 @@ static const struct component_master_ops mtk_drm_ops = {
 };
 
 static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
+	{ .compatible = "mediatek,mt6789-disp-aal",
+	  .data = (void *)MTK_DISP_AAL},
+	{ .compatible = "mediatek,mt6789-disp-ccorr",
+	  .data = (void *)MTK_DISP_CCORR },
+	{ .compatible = "mediatek,mt6789-disp-color",
+	  .data = (void *)MTK_DISP_COLOR },
+	{ .compatible = "mediatek,mt6789-disp-dither",
+	  .data = (void *)MTK_DISP_DITHER },
+	{ .compatible = "mediatek,mt6789-disp-dsc",
+	  .data = (void *)MTK_DISP_DSC },
+	{ .compatible = "mediatek,mt6789-disp-gamma",
+	  .data = (void *)MTK_DISP_GAMMA },
+	{ .compatible = "mediatek,mt6789-disp-postmask",
+	  .data = (void *)MTK_DISP_POSTMASK },
 	{ .compatible = "mediatek,mt8167-disp-aal",
 	  .data = (void *)MTK_DISP_AAL},
 	{ .compatible = "mediatek,mt8173-disp-aal",
@@ -742,6 +804,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	{ .compatible = "mediatek,mt2701-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt2712-disp-mutex",
+	  .data = (void *)MTK_DISP_MUTEX },
+	{ .compatible = "mediatek,mt6789-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt8167-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
@@ -785,6 +849,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	  .data = (void *)MTK_DISP_PWM },
 	{ .compatible = "mediatek,mt8173-disp-pwm",
 	  .data = (void *)MTK_DISP_PWM },
+	{ .compatible = "mediatek,mt6789-disp-rdma",
+	  .data = (void *)MTK_DISP_RDMA },
 	{ .compatible = "mediatek,mt2701-disp-rdma",
 	  .data = (void *)MTK_DISP_RDMA },
 	{ .compatible = "mediatek,mt8167-disp-rdma",
@@ -818,6 +884,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	{ .compatible = "mediatek,mt8195-dpi",
 	  .data = (void *)MTK_DPI },
 	{ .compatible = "mediatek,mt2701-dsi",
+	  .data = (void *)MTK_DSI },
+	{ .compatible = "mediatek,mt6789-dsi",
 	  .data = (void *)MTK_DSI },
 	{ .compatible = "mediatek,mt8173-dsi",
 	  .data = (void *)MTK_DSI },
