@@ -12,7 +12,8 @@
  * reservation has no "no-map", so the range stays in the kernel linear map and
  * must be reached with __va() -- ioremap() of linear-mapped RAM is refused.
  * Because the mapping is cacheable but the display controller reads DRAM
- * directly, every glyph is cleaned to the point of coherency after it is drawn.
+ * directly, drawn text is cleaned to the point of coherency before each output
+ * call returns.
  *
  * Deliberately independent of simpledrm/fbcon: those need a simple-framebuffer
  * DT node and a working ioremap of the range, neither of which holds under the
@@ -28,6 +29,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 
+#include <asm/barrier.h>
 #include <asm/cacheflush.h>
 
 /* Geometry from DEVICE.md: atag,videolfb-fb_base_l and the vramSize arithmetic. */
@@ -48,7 +50,27 @@
 static u8 *jagar_fb;
 static unsigned int jagar_col, jagar_row;
 
-void jagar_fbcon_puts(const char *s);
+/*
+ * Columns of jagar_row drawn since the last clean to the point of coherency.
+ * Empty while jagar_dirty_lo > jagar_dirty_hi. Cleaning once per text row and
+ * output call, rather than once per glyph scanline, replaces 16 clean + DSB
+ * pairs per character with one DSB per row of text.
+ */
+static unsigned int jagar_dirty_lo = JAGAR_COLS, jagar_dirty_hi;
+
+static void jagar_fbcon_puts(const char *s);
+
+/*
+ * The panel is mounted 180 degrees from the framebuffer's origin, so every
+ * pixel is written to (W-1-x, H-1-y). Without this the log comes out upside
+ * down and mirrored on the screen. This returns the start of the memory line
+ * that shows scanline @y of text row @row.
+ */
+static u8 *jagar_fb_line(unsigned int row, unsigned int y)
+{
+	return jagar_fb +
+	       (JAGAR_FB_HEIGHT - 1 - (row * GLYPH_H + y)) * JAGAR_FB_STRIDE;
+}
 
 static void jagar_fb_clear_row(unsigned int row)
 {
@@ -58,47 +80,76 @@ static void jagar_fb_clear_row(unsigned int row)
 		return;
 
 	for (y = 0; y < GLYPH_H; y++) {
-		unsigned int dy = JAGAR_FB_HEIGHT - 1 - (row * GLYPH_H + y);
-		u8 *line = jagar_fb + dy * JAGAR_FB_STRIDE;
-		u32 *px = (u32 *)line;
+		u32 *px = (u32 *)jagar_fb_line(row, y);
 		unsigned int x;
 
 		for (x = 0; x < JAGAR_FB_WIDTH; x++)
 			px[x] = JAGAR_BG;
-
-		dcache_clean_poc((unsigned long)line,
-				 (unsigned long)line + JAGAR_FB_WIDTH * JAGAR_FB_BPP);
 	}
-}
-
-static void jagar_fb_draw_glyph(unsigned int row, unsigned int col, unsigned char c)
-{
-	const u8 *glyph = font_data_buf(font_vga_8x16.data) + c * GLYPH_H;
-	unsigned int y;
 
 	/*
-	 * The panel is mounted 180 degrees from the framebuffer's origin, so
-	 * every pixel is written to (W-1-x, H-1-y). Without this the log comes
-	 * out upside down and mirrored on the screen.
+	 * The row is flipped, so its last scanline is lowest in memory. One
+	 * clean covers all 16 lines; the stride padding between them is
+	 * reserved framebuffer memory, and cleaning it changes no data.
 	 */
+	dcache_clean_poc((unsigned long)jagar_fb_line(row, GLYPH_H - 1),
+			 (unsigned long)jagar_fb_line(row, 0) +
+			 JAGAR_FB_WIDTH * JAGAR_FB_BPP);
+}
+
+/*
+ * The display controller reads DRAM directly, so drawn glyphs are invisible
+ * until cleaned. Every output path ends here before returning, so a hang
+ * right after a message still leaves it on the panel.
+ */
+static void jagar_fb_clean_dirty(void)
+{
+	unsigned long x0, x1;
+	unsigned int y;
+
+	if (jagar_dirty_lo > jagar_dirty_hi)
+		return;
+
+	/* Column c covers pixels [W - (c + 1) * GLYPH_W, W - c * GLYPH_W). */
+	x0 = (JAGAR_FB_WIDTH - (jagar_dirty_hi + 1) * GLYPH_W) * JAGAR_FB_BPP;
+	x1 = (JAGAR_FB_WIDTH - jagar_dirty_lo * GLYPH_W) * JAGAR_FB_BPP;
+
 	for (y = 0; y < GLYPH_H; y++) {
-		unsigned int dy = JAGAR_FB_HEIGHT - 1 - (row * GLYPH_H + y);
-		unsigned int dx_end = JAGAR_FB_WIDTH - 1 - col * GLYPH_W;
-		u8 *line = jagar_fb + dy * JAGAR_FB_STRIDE;
-		u32 *px = (u32 *)line;
+		unsigned long line = (unsigned long)jagar_fb_line(jagar_row, y);
+
+		dcache_clean_poc_nosync(line + x0, line + x1);
+	}
+	dsb(sy);
+
+	jagar_dirty_lo = JAGAR_COLS;
+	jagar_dirty_hi = 0;
+}
+
+static void jagar_fb_draw_glyph(unsigned int col, unsigned char c)
+{
+	const u8 *glyph = font_data_buf(font_vga_8x16.data) + c * GLYPH_H;
+	unsigned int dx_end = JAGAR_FB_WIDTH - 1 - col * GLYPH_W;
+	unsigned int y;
+
+	for (y = 0; y < GLYPH_H; y++) {
+		u32 *px = (u32 *)jagar_fb_line(jagar_row, y);
 		u8 bits = glyph[y];
 		unsigned int x;
 
 		for (x = 0; x < GLYPH_W; x++)
 			px[dx_end - x] = (bits & (0x80u >> x)) ? JAGAR_FG : JAGAR_BG;
-
-		dcache_clean_poc((unsigned long)(px + dx_end - (GLYPH_W - 1)),
-				 (unsigned long)(px + dx_end + 1));
 	}
+
+	if (col < jagar_dirty_lo)
+		jagar_dirty_lo = col;
+	if (col > jagar_dirty_hi)
+		jagar_dirty_hi = col;
 }
 
 static void jagar_fb_newline(void)
 {
+	jagar_fb_clean_dirty();
+
 	jagar_col = 0;
 	jagar_row++;
 	if (jagar_row >= JAGAR_ROWS)
@@ -107,9 +158,11 @@ static void jagar_fb_newline(void)
 	/*
 	 * Wrap instead of scrolling: shifting 7.4 MiB per line would be far too
 	 * slow against the watchdog. Clearing one row ahead leaves a visible gap
-	 * marking where the newest text ends and the oldest begins.
+	 * marking where the newest text ends and the oldest begins. The row
+	 * just entered was that gap one newline ago (or was cleared by
+	 * jagar_fbcon_early_init()), and nothing draws outside jagar_row, so
+	 * only the new gap needs clearing.
 	 */
-	jagar_fb_clear_row(jagar_row);
 	jagar_fb_clear_row((jagar_row + 1) % JAGAR_ROWS);
 }
 
@@ -133,7 +186,7 @@ static void jagar_fb_putc(unsigned char c)
 	if (jagar_col >= JAGAR_COLS)
 		jagar_fb_newline();
 
-	jagar_fb_draw_glyph(jagar_row, jagar_col, c);
+	jagar_fb_draw_glyph(jagar_col, c);
 	jagar_col++;
 }
 
@@ -153,6 +206,15 @@ static void jagar_fb_putc(unsigned char c)
  * than boot currently survives. Text accumulates in a BSS buffer and is flushed
  * once ioremap is usable -- the zone is "no-map", so it is absent from the
  * linear map and __va() would not work here (the opposite of the framebuffer).
+ *
+ * The mirror only covers boot until ramoops itself owns the zone. Each flush
+ * appends just the bytes added since the last one; it runs with interrupts off
+ * in the console path, and rewriting the whole log every record made that
+ * quadratic. ramoops zaps the zone header when it probes and then registers
+ * its own console, which replays the complete printk log into the zone. From
+ * then on every write here would reset its ring position to ours and freeze
+ * the persisted log at its first 64 KiB, so the mirror retires as soon as the
+ * header stops matching what it last wrote.
  */
 #define JAGAR_PSTORE_CONSOLE_PHYS	0x480e0000UL
 #define JAGAR_PSTORE_CONSOLE_SIZE	0x80000UL
@@ -171,6 +233,8 @@ static unsigned int jagar_log_len;
 static void __iomem *jagar_prz;		/* full zone, valid once slab is up */
 static void __iomem *jagar_prz_early;	/* 4K early_ioremap window */
 static unsigned int jagar_prz_limit;
+static unsigned int jagar_prz_len;	/* bytes of jagar_log in the zone */
+static bool jagar_prz_retired;		/* ramoops owns the zone */
 
 /*
  * Map a 4K window of the zone before the allocators exist. setup_arch() runs
@@ -196,6 +260,9 @@ static void jagar_pstore_flush(void)
 	unsigned int len = jagar_log_len;
 	unsigned int limit;
 
+	if (jagar_prz_retired)
+		return;
+
 	if (jagar_prz_early) {
 		prb = (struct jagar_prb __iomem *)jagar_prz_early;
 		limit = jagar_prz_limit;
@@ -215,11 +282,27 @@ static void jagar_pstore_flush(void)
 
 	if (len > limit)
 		len = limit;
+	if (len <= jagar_prz_len)
+		return;
 
-	memcpy_toio(prb->data, jagar_log, len);
+	/*
+	 * After the first flush the header holds exactly what was last written
+	 * here. Anything else means ramoops has zapped or appended to the zone.
+	 */
+	if (jagar_prz_len &&
+	    (readl(&prb->size) != jagar_prz_len ||
+	     readl(&prb->start) != jagar_prz_len)) {
+		jagar_prz_retired = true;
+		return;
+	}
+
+	memcpy_toio(prb->data + jagar_prz_len, jagar_log + jagar_prz_len,
+		    len - jagar_prz_len);
+	/* writel() orders the data before the header that publishes it. */
 	writel(len, &prb->size);
 	writel(len, &prb->start);
 	writel(PERSISTENT_RAM_SIG, &prb->sig);
+	jagar_prz_len = len;
 }
 
 static void jagar_log_putc(unsigned char c)
@@ -258,7 +341,7 @@ void jagar_pstore_checkpoint(void)
 	jagar_pstore_flush();
 }
 
-void jagar_fbcon_puts(const char *s)
+static void jagar_fbcon_puts(const char *s)
 {
 	while (*s) {
 		jagar_log_putc(*s);
@@ -266,6 +349,8 @@ void jagar_fbcon_puts(const char *s)
 			jagar_fb_putc(*s);
 		s++;
 	}
+	if (jagar_fb)
+		jagar_fb_clean_dirty();
 }
 
 /*
@@ -296,6 +381,8 @@ static void jagar_console_write(struct console *co, const char *s,
 			jagar_fb_putc(*s);
 		s++;
 	}
+	if (jagar_fb)
+		jagar_fb_clean_dirty();
 	jagar_pstore_flush();
 }
 
