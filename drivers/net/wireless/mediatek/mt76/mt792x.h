@@ -39,6 +39,8 @@
 #define MT792x_BASIC_RATES_TBL	14
 
 #define MT792x_WATCHDOG_TIME	(HZ / 4)
+/* mac_work runs between survey/MIB register polls on SDIO (2 s) */
+#define MT792x_SDIO_STATS_RUNS	8
 
 #define MT792x_DRV_OWN_RETRY_COUNT	10
 #define MT792x_MCU_INIT_RETRY_COUNT	10

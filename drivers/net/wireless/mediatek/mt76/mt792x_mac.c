@@ -15,16 +15,34 @@ void mt792x_mac_work(struct work_struct *work)
 					       mac_work.work);
 	phy = mphy->priv;
 
-	mt792x_mutex_acquire(phy->dev);
+	if (mt76_is_sdio(mphy->dev)) {
+		/* On SDIO each register read is an MCU command round trip
+		 * of about 3 ms under the mt76 mutex, so a MIB update costs
+		 * about 100 ms of bus time. Every consumer of these counters
+		 * (get_survey, get_stats, ethtool, debugfs) refreshes them
+		 * on demand; poll here only often enough that the
+		 * read-clear hardware counters cannot saturate.
+		 */
+		if (++mphy->mac_work_count == MT792x_SDIO_STATS_RUNS) {
+			mphy->mac_work_count = 0;
 
-	mt76_update_survey(mphy);
-	if (++mphy->mac_work_count == 2) {
-		mphy->mac_work_count = 0;
+			mt792x_mutex_acquire(phy->dev);
+			mt76_update_survey(mphy);
+			mt792x_mac_update_mib_stats(phy);
+			mt792x_mutex_release(phy->dev);
+		}
+	} else {
+		mt792x_mutex_acquire(phy->dev);
 
-		mt792x_mac_update_mib_stats(phy);
+		mt76_update_survey(mphy);
+		if (++mphy->mac_work_count == 2) {
+			mphy->mac_work_count = 0;
+
+			mt792x_mac_update_mib_stats(phy);
+		}
+
+		mt792x_mutex_release(phy->dev);
 	}
-
-	mt792x_mutex_release(phy->dev);
 
 	mt76_tx_status_check(mphy->dev, false);
 	ieee80211_queue_delayed_work(phy->mt76->hw, &mphy->mac_work,
