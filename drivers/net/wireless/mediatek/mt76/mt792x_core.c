@@ -317,6 +317,8 @@ int mt792x_get_stats(struct ieee80211_hw *hw,
 
 	mt792x_mutex_acquire(phy->dev);
 
+	mt792x_mac_update_mib_stats(phy);
+
 	stats->dot11RTSSuccessCount = mib->rts_cnt;
 	stats->dot11RTSFailureCount = mib->rts_retries_cnt;
 	stats->dot11FCSErrorCount = mib->fcs_err_cnt;
