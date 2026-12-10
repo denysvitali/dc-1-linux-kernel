@@ -700,6 +700,7 @@ static struct i2c_driver ilitek_ts_i2c_driver = {
 		.pm = pm_sleep_ptr(&ilitek_pm_ops),
 		.of_match_table = of_match_ptr(ilitek_ts_i2c_match),
 		.acpi_match_table = ACPI_PTR(ilitekts_acpi_id),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = ilitek_ts_i2c_probe,
 	.id_table = ilitek_ts_i2c_id,
