@@ -18,7 +18,8 @@
  * every negotiable voltage stays inside the charger's OVP buckets. No
  * interrupt line is described either, so alerts are polled; PD sources
  * retransmit their capabilities, which absorbs the poll latency while a
- * contract forms. The MUSB dual-role switch is looked up by compatible
+ * contract forms. The poll slows down only while the port is provably
+ * empty (see mt6375_tcpc_poll()). The MUSB dual-role switch is looked up by compatible
  * because the connector is a software node and cannot graph-link into the
  * OF tree.
  *
@@ -74,7 +75,24 @@
 /* FOD enable lives in bit 6; the foreign-object feature stays off */
 #define MT6375_FOD_EN			BIT(6)
 
+/*
+ * Alert polling. Any port activity, or a partner/VBUS/VCONN on the
+ * connector, keeps the 15 ms poll that PD message timing needs. Once the
+ * port has been quiet for MT6375_TCPC_ACTIVE_HOLD_MS and reads empty, the
+ * poll drops to MT6375_TCPC_IDLE_POLL_MS: an attach latches CC_STATUS (and
+ * VBUS POWER_STATUS) in ALERT until software clears it, so the slow poll
+ * only delays seeing it -- by less than one DRP toggle period -- and the
+ * first alert restores the fast rate before TCPM starts tCCDebounce.
+ */
 #define MT6375_TCPC_POLL_MS		15
+#define MT6375_TCPC_IDLE_POLL_MS	100
+#define MT6375_TCPC_ACTIVE_HOLD_MS	5000
+#define MT6375_TCPC_POWER_BUSY		(TCPC_POWER_STATUS_DBG_ACC_CON | \
+					 TCPC_POWER_STATUS_UNINIT | \
+					 TCPC_POWER_STATUS_SOURCING_VBUS | \
+					 TCPC_POWER_STATUS_VBUS_PRES | \
+					 TCPC_POWER_STATUS_VCONN_PRES | \
+					 TCPC_POWER_STATUS_SINKING_VBUS)
 
 int mt6375_charger_program_input(u32 mv, u32 ma);
 
@@ -90,6 +108,8 @@ struct mt6375_tcpc {
 	struct tcpci *tcpci;
 	struct notifier_block psy_nb;
 	struct delayed_work poll;
+	unsigned long active_until;
+	bool idle;
 	int (*set_vbus)(void *data, bool source);
 	void *set_vbus_data;
 };
@@ -207,13 +227,47 @@ static const struct software_node mt6375_tcpc_connector_node = {
 	.parent = &mt6375_tcpc_root_node,
 };
 
+/*
+ * Nothing on the connector: no CC termination seen (or the TCPC is still
+ * DRP-toggling, i.e. has not found one), no VBUS or VCONN, not sourcing or
+ * sinking. A failed read counts as busy.
+ */
+static bool mt6375_tcpc_port_idle(struct mt6375_tcpc *tcpc)
+{
+	struct regmap *regmap = tcpc->data.regmap;
+	unsigned int cc, pwr;
+
+	if (regmap_read(regmap, TCPC_CC_STATUS, &cc) ||
+	    regmap_read(regmap, TCPC_POWER_STATUS, &pwr))
+		return false;
+
+	if (pwr & MT6375_TCPC_POWER_BUSY)
+		return false;
+
+	return (cc & TCPC_CC_STATUS_TOGGLING) ||
+	       !(cc & (TCPC_CC_STATUS_CC1 | TCPC_CC_STATUS_CC2));
+}
+
 static void mt6375_tcpc_poll(struct work_struct *work)
 {
 	struct mt6375_tcpc *tcpc =
 		container_of(work, struct mt6375_tcpc, poll.work);
+	unsigned int ms;
 
-	tcpci_irq(tcpc->tcpci);
-	schedule_delayed_work(&tcpc->poll, msecs_to_jiffies(MT6375_TCPC_POLL_MS));
+	if (tcpci_irq(tcpc->tcpci) != IRQ_NONE) {
+		tcpc->idle = false;
+		tcpc->active_until = jiffies +
+			msecs_to_jiffies(MT6375_TCPC_ACTIVE_HOLD_MS);
+	} else if (!tcpc->idle && time_after(jiffies, tcpc->active_until)) {
+		tcpc->idle = mt6375_tcpc_port_idle(tcpc);
+		if (!tcpc->idle)
+			tcpc->active_until = jiffies +
+				msecs_to_jiffies(MT6375_TCPC_ACTIVE_HOLD_MS);
+	}
+
+	ms = tcpc->idle ? MT6375_TCPC_IDLE_POLL_MS : MT6375_TCPC_POLL_MS;
+	/* Unbound: a 15 ms poll has no reason to keep one big core awake. */
+	queue_delayed_work(system_dfl_wq, &tcpc->poll, msecs_to_jiffies(ms));
 }
 
 static int mt6375_tcpc_psy_notify(struct notifier_block *nb,
@@ -255,6 +309,17 @@ static int mt6375_tcpc_init(struct tcpci *tcpci, struct tcpci_data *data)
 	if (ret)
 		return ret;
 	usleep_range(1000, 2000);
+
+	/*
+	 * The software reset sets the register-reset fault again after
+	 * tcpci_init() acknowledged it. Left latched, FAULT stays asserted
+	 * in ALERT, where writing ALERT cannot clear it, and every poll
+	 * repeats that write.
+	 */
+	ret = regmap_write(regmap, TCPC_FAULT_STATUS,
+			   TCPC_FAULT_STATUS_ALL_REG_RST_TO_DEFAULT);
+	if (ret)
+		return ret;
 
 	ret = regmap_multi_reg_write(regmap, mt6375_tcpc_init_regs,
 				     ARRAY_SIZE(mt6375_tcpc_init_regs));
@@ -368,8 +433,10 @@ static int mt6375_tcpc_probe(struct platform_device *pdev)
 		goto err_unregister_port;
 
 	platform_set_drvdata(pdev, tcpc);
-	schedule_delayed_work(&tcpc->poll,
-			      msecs_to_jiffies(MT6375_TCPC_POLL_MS));
+	tcpc->active_until = jiffies +
+		msecs_to_jiffies(MT6375_TCPC_ACTIVE_HOLD_MS);
+	queue_delayed_work(system_dfl_wq, &tcpc->poll,
+			   msecs_to_jiffies(MT6375_TCPC_POLL_MS));
 
 	dev_info(&pdev->dev, "MT6375 Type-C port controller, polling alerts\n");
 	return 0;
