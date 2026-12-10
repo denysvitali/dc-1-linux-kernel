@@ -13,6 +13,7 @@
 #define MT7921_FILTER_ENABLE		BIT(31)
 
 #define MT7921_MAX_AID                  20
+#define MT7921_SDIO_STA_POLL_INTERVAL	(HZ / 2)
 
 #define MT7921_TX_RING_SIZE		2048
 #define MT7921_TX_MCU_RING_SIZE		256

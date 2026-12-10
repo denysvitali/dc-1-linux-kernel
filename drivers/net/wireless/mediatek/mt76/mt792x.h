@@ -333,6 +333,8 @@ struct mt792x_dev {
 
 	struct work_struct ipv6_ns_work;
 	struct delayed_work mlo_pm_work;
+	/* SDIO: earliest jiffies of the next WTBL station poll */
+	unsigned long sta_poll_next;
 	/* IPv6 addresses for WoWLAN */
 	struct sk_buff_head ipv6_ns_list;
 

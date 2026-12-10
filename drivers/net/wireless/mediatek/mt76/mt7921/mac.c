@@ -840,6 +840,20 @@ bool mt7921_usb_sdio_tx_status_data(struct mt76_dev *mdev, u8 *update)
 {
 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
 
+	/* On SDIO every WTBL read in mt7921_mac_sta_poll() is an MCU command
+	 * and event round trip, ten per station, with the device mutex held.
+	 * Poll at most once per MT7921_SDIO_STA_POLL_INTERVAL: the airtime
+	 * counters are cumulative and a station stays on sta_poll_list until
+	 * the next poll, so only reporting latency grows. Zero means not yet
+	 * polled; jiffies start below zero, so it must not gate.
+	 */
+	if (mt76_is_sdio(mdev)) {
+		if (dev->sta_poll_next &&
+		    time_before(jiffies, dev->sta_poll_next))
+			return false;
+		dev->sta_poll_next = jiffies + MT7921_SDIO_STA_POLL_INTERVAL;
+	}
+
 	mt792x_mutex_acquire(dev);
 	mt7921_mac_sta_poll(dev);
 	mt792x_mutex_release(dev);
