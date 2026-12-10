@@ -66,11 +66,18 @@ static void __iomem *jagar_wdt_va;
 unsigned int jagar_usb_probe_stage;
 unsigned int jagar_usb_phy_present;
 
+#ifdef CONFIG_JAGAR_FBCON
 void jagar_fbcon_early_init(void);
 void jagar_pstore_checkpoint(void);
 void jagar_pstore_early_init(void);
 void jagar_pstore_drop_early(void);
 void jagar_note_checkpoint(unsigned int n);
+#else
+static inline void jagar_fbcon_early_init(void) { }
+static inline void jagar_pstore_early_init(void) { }
+static inline void jagar_pstore_drop_early(void) { }
+static inline void jagar_note_checkpoint(unsigned int n) { }
+#endif
 
 /*
  * jagar_wdt_va starts life as an early_ioremap() mapping, which

@@ -196,6 +196,20 @@ config ARCH_MEDIATEK
 	  This enables support for MediaTek MT27xx, MT65xx, MT76xx
 	  & MT81xx ARMv8 SoCs
 
+config JAGAR_FBCON
+	bool "Daylight DC-1 (jagar) early panel console"
+	depends on ARCH_MEDIATEK
+	default y
+	help
+	  Render printk output into the framebuffer that the Daylight DC-1
+	  (jagar) bootloader leaves scanning out at a fixed physical address,
+	  from setup_arch() onwards, and mirror early boot text into the
+	  ramoops console zone until ramoops takes it over.
+
+	  It is the only on-panel output for a DC-1 boot that fails before
+	  the display driver binds. It writes to fixed DC-1 physical
+	  addresses, so say N when building for any other board.
+
 config ARCH_MESON
 	bool "Amlogic Platforms"
 	help

@@ -37,7 +37,9 @@ obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
 			   cpufeature.o alternative.o cacheinfo.o		\
 			   smp.o smp_spin_table.o topology.o smccc-call.o	\
 			   syscall.o proton-pack.o idle.o patching.o pi/	\
-			   jump_label.o jagar_fbcon.o
+			   jump_label.o
+
+obj-$(CONFIG_JAGAR_FBCON)		+= jagar_fbcon.o
 
 obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
 					   sys_compat.o
