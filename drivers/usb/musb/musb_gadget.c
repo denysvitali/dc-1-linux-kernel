@@ -1836,6 +1836,7 @@ static int musb_gadget_start(struct usb_gadget *g,
 {
 	struct musb		*musb = gadget_to_musb(g);
 	unsigned long		flags;
+	bool			host;
 	int			retval = 0;
 
 	if (driver->max_speed < USB_SPEED_HIGH) {
@@ -1855,7 +1856,8 @@ static int musb_gadget_start(struct usb_gadget *g,
 	 * before the gadget bound. Do not yank the PHY back to device;
 	 * D+ stays down until the role switch asks for it.
 	 */
-	if (!is_host_active(musb)) {
+	host = is_host_active(musb);
+	if (!host) {
 		if (musb->xceiv)
 			otg_set_peripheral(musb->xceiv->otg, &musb->g);
 		else
@@ -1865,7 +1867,14 @@ static int musb_gadget_start(struct usb_gadget *g,
 	}
 	spin_unlock_irqrestore(&musb->lock, flags);
 
-	musb_start(musb);
+	/*
+	 * The host side starts the controller itself (root-hub port power).
+	 * musb_start() here would end its live session: with VBUS supplied
+	 * by a powered dock and the state not A_WAIT_BCON, it clears
+	 * DEVCTL.SESSION, so nothing attached afterwards is ever detected.
+	 */
+	if (!host)
+		musb_start(musb);
 
 	/* REVISIT:  funcall to other code, which also
 	 * handles power budgeting ... this way also
