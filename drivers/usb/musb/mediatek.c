@@ -78,12 +78,6 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 	switch (role) {
 	case USB_ROLE_HOST:
 		new_role = USB_ROLE_HOST;
-		if (glue->role == USB_ROLE_NONE) {
-			ret = phy_power_on(glue->phy);
-			if (ret)
-				return ret;
-		}
-
 		/* Leave the gadget driver bound (unbind wedges configfs
 		 * and musb_gadget_stop() also stops the host). Just drop
 		 * D+ so a hub can see a host, not a device.
@@ -92,16 +86,26 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 			usb_gadget_disconnect(&musb->g);
 
 		/*
-		 * End the device-mode session first. With
-		 * mediatek,force-vbus-valid the PHY holds BVALID in device
-		 * mode, so a B session is live here; MUSB samples ID only when
-		 * a session starts, and forcing ID low under the live session
-		 * leaves DEVCTL at B-device (0x99) until musb_set_host() times
-		 * out. A PD dock's DR_SWAP then fails and the dock drops CC.
+		 * End a device-mode session the way a detach does. With
+		 * mediatek,force-vbus-valid the PHY holds VBUSVALID/BVALID in
+		 * device mode, so clearing DEVCTL.SESSION alone leaves MUSB a
+		 * B-device: it resamples ID only after it has seen session
+		 * end. Returning the PHY to OTG mode and powering it off
+		 * asserts SESSEND and drops the valid inputs, as the
+		 * device -> none -> host sequence does. Without it,
+		 * musb_set_host() times out at B-device (0x99) and a PD dock's
+		 * DR_SWAP to host fails.
 		 */
 		devctl &= ~MUSB_DEVCTL_SESSION;
 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
-		usleep_range(1000, 2000);
+		if (glue->role == USB_ROLE_DEVICE) {
+			phy_set_mode(glue->phy, PHY_MODE_USB_OTG);
+			phy_power_off(glue->phy);
+			usleep_range(1000, 2000);
+		}
+		ret = phy_power_on(glue->phy);
+		if (ret)
+			return ret;
 
 		/*
 		 * Force ID low before starting the MUSB session. Starting the
