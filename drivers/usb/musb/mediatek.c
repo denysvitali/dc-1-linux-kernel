@@ -8,6 +8,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -89,6 +90,18 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 		 */
 		if (musb->g.udc)
 			usb_gadget_disconnect(&musb->g);
+
+		/*
+		 * End the device-mode session first. With
+		 * mediatek,force-vbus-valid the PHY holds BVALID in device
+		 * mode, so a B session is live here; MUSB samples ID only when
+		 * a session starts, and forcing ID low under the live session
+		 * leaves DEVCTL at B-device (0x99) until musb_set_host() times
+		 * out. A PD dock's DR_SWAP then fails and the dock drops CC.
+		 */
+		devctl &= ~MUSB_DEVCTL_SESSION;
+		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
+		usleep_range(1000, 2000);
 
 		/*
 		 * Force ID low before starting the MUSB session. Starting the
