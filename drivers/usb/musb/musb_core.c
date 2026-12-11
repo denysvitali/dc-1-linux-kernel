@@ -1212,7 +1212,14 @@ void musb_start(struct musb *musb)
 	 * (b) vbus present/connect IRQ, peripheral mode;
 	 * (c) peripheral initiates, using SRP
 	 */
-	if (musb->port_mode != MUSB_HOST &&
+	/*
+	 * A live host session must survive: on a dual-role port a Type-C
+	 * DR_SWAP can make us host before the gadget driver binds, and
+	 * musb_gadget_start() calls this to enable interrupts. With VBUS
+	 * supplied by the partner (a powered dock) the check below would
+	 * otherwise treat us as a B-device and drop the session.
+	 */
+	if (musb->port_mode != MUSB_HOST && !is_host_active(musb) &&
 	    musb_get_state(musb) != OTG_STATE_A_WAIT_BCON &&
 	    (devctl & MUSB_DEVCTL_VBUS) == MUSB_DEVCTL_VBUS) {
 		musb->is_active = 1;

@@ -14,7 +14,6 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
-#include <linux/pm_runtime.h>
 #include <linux/usb/role.h>
 #include <linux/usb/usb_phy_generic.h>
 #include <asm/setup.h>
@@ -79,16 +78,6 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 	switch (role) {
 	case USB_ROLE_HOST:
 		new_role = USB_ROLE_HOST;
-		/*
-		 * Hold the controller awake for as long as we are host. MUSB
-		 * signals CONNECT only while clocked, and a dock may attach its
-		 * hub seconds after the DR_SWAP (once a DisplayPort alt mode is
-		 * configured): by then an idle controller has runtime-suspended,
-		 * the connect is lost and the hub is never enumerated. Dropped
-		 * when the role leaves host.
-		 */
-		pm_runtime_get_sync(musb->controller);
-		devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
 		/* Leave the gadget driver bound (unbind wedges configfs
 		 * and musb_gadget_stop() also stops the host). Just drop
 		 * D+ so a hub can see a host, not a device.
@@ -115,10 +104,8 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 			usleep_range(1000, 2000);
 		}
 		ret = phy_power_on(glue->phy);
-		if (ret) {
-			pm_runtime_put_autosuspend(musb->controller);
+		if (ret)
 			return ret;
-		}
 
 		/*
 		 * Force ID low before starting the MUSB session. Starting the
@@ -135,7 +122,6 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 				phy_power_off(glue->phy);
 			else if (musb->g.udc && musb->gadget_driver)
 				usb_gadget_connect(&musb->g);
-			pm_runtime_put_autosuspend(musb->controller);
 			return ret;
 		}
 		musb->xceiv->otg->state = OTG_STATE_A_WAIT_VRISE;
@@ -170,8 +156,6 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 		return -EINVAL;
 	}
 
-	if (glue->role == USB_ROLE_HOST)
-		pm_runtime_put_autosuspend(musb->controller);
 	glue->role = new_role;
 	phy_set_mode(glue->phy, glue->phy_mode);
 
