@@ -401,7 +401,50 @@ out:
 static struct {
 	struct regmap *regmap;
 	struct device *dev;
-} mt6375_chg_bridge;
+	struct power_supply *psy;
+	int online;		/* last value reported to userspace */
+	unsigned int checks;	/* PWR_RDY samples left after a kick */
+} mt6375_chg_bridge = { .online = -1 };
+
+/*
+ * ONLINE follows PWR_RDY, which has no interrupt here, so nothing told
+ * userspace when a charger came or went: UPower kept the adapter at its
+ * boot value and Plasma could show a charging tablet as unplugged. Every
+ * TCPM attach, contract and detach passes through
+ * mt6375_charger_program_input(), so sample PWR_RDY for a short window
+ * after each call (VBUS may still be settling) and send a change event
+ * whenever it moves.
+ */
+#define MT6375_NOTIFY_CHECKS		4
+#define MT6375_NOTIFY_INTERVAL		msecs_to_jiffies(500)
+
+static void mt6375_notify_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(mt6375_notify_work, mt6375_notify_work_fn);
+
+static void mt6375_notify_work_fn(struct work_struct *work)
+{
+	struct power_supply *psy = READ_ONCE(mt6375_chg_bridge.psy);
+	struct regmap *regmap = READ_ONCE(mt6375_chg_bridge.regmap);
+	unsigned int stat0;
+	int online;
+
+	if (!psy || !regmap)
+		return;
+
+	if (!regmap_read(regmap, MT6375_REG_CHG_STAT0, &stat0)) {
+		online = !!(stat0 & MT6375_PWR_RDY);
+		if (online != mt6375_chg_bridge.online) {
+			mt6375_chg_bridge.online = online;
+			power_supply_changed(psy);
+		}
+	}
+
+	if (mt6375_chg_bridge.checks) {
+		mt6375_chg_bridge.checks--;
+		schedule_delayed_work(&mt6375_notify_work,
+				      MT6375_NOTIFY_INTERVAL);
+	}
+}
 
 /**
  * mt6375_charger_program_input - apply a PD sink contract to the input stage
@@ -462,6 +505,9 @@ int mt6375_charger_program_input(u32 mv, u32 ma)
 	else if (!ret)
 		dev_info(mt6375_chg_bridge.dev,
 			 "PD detach: input stage back to policy defaults\n");
+
+	mt6375_chg_bridge.checks = MT6375_NOTIFY_CHECKS;
+	mod_delayed_work(system_wq, &mt6375_notify_work, 0);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(mt6375_charger_program_input);
@@ -651,6 +697,8 @@ static void mt6375_remove(struct i2c_client *client)
 		platform_device_unregister(charger->tcpc_pdev);
 	if (charger->tcpc_client)
 		i2c_unregister_device(charger->tcpc_client);
+	WRITE_ONCE(mt6375_chg_bridge.psy, NULL);
+	cancel_delayed_work_sync(&mt6375_notify_work);
 	cancel_delayed_work_sync(&charger->poll_work);
 }
 
@@ -739,8 +787,12 @@ static int mt6375_probe(struct i2c_client *client)
 				     "failed to spawn the TCPC device\n");
 	}
 
-	mt6375_chg_bridge.regmap = charger->regmap;
 	mt6375_chg_bridge.dev = &client->dev;
+	mt6375_chg_bridge.online = -1;
+	WRITE_ONCE(mt6375_chg_bridge.psy, psy);
+	WRITE_ONCE(mt6375_chg_bridge.regmap, charger->regmap);
+	/* Report an attach TCPM saw before the bridge was published. */
+	mod_delayed_work(system_wq, &mt6375_notify_work, 0);
 
 	INIT_DELAYED_WORK(&charger->poll_work, mt6375_poll_work);
 	schedule_delayed_work(&charger->poll_work, 0);
