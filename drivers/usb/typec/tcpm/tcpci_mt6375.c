@@ -230,19 +230,24 @@ static const struct software_node mt6375_tcpc_connector_node = {
 
 /*
  * Declare DisplayPort as a port alternate mode (DFP_D, DP signalling,
- * receptacle, pin assignments C/D/E) so typec_displayport can enter it on
+ * receptacle, pin assignments C/E) so typec_displayport can enter it on
  * a dock. A Lenovo 40B0 Thunderbolt 4 dock reports all of its modes as
  * "not attempted" in its Billboard device and keeps the downstream ports of
  * its USB 2.0 hub without a connection until a host enters one. The DC-1
  * has no DisplayPort path; the mode only satisfies the dock, and MUSB uses
  * the USB 2.0 pair, which DP pin assignments leave alone.
+ *
+ * Do not offer multi-function pin assignment D. MUSB is USB 2.0 only, so
+ * the SuperSpeed pairs D reserves never train; the 40B0 prefers D and then
+ * routes its downstream hubs to that SuperSpeed path, leaving them
+ * disconnected. With C it connects them to the USB 2.0 hub and a mouse on
+ * the dock enumerates.
  */
 static const struct property_entry mt6375_tcpc_dp_props[] = {
 	PROPERTY_ENTRY_U16("svid", USB_TYPEC_DP_SID),
 	PROPERTY_ENTRY_U32("vdo", DP_CAP_DFP_D |
 				  (DP_CAP_SIGNALLING_HBR3 << 2) | DP_CAP_RECEPTACLE |
-				  ((BIT(DP_PIN_ASSIGN_C) | BIT(DP_PIN_ASSIGN_D) |
-				    BIT(DP_PIN_ASSIGN_E)) << 8)),
+				  ((BIT(DP_PIN_ASSIGN_C) | BIT(DP_PIN_ASSIGN_E)) << 8)),
 	{ }
 };
 
