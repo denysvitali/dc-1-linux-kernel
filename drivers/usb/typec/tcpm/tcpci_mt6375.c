@@ -43,6 +43,7 @@
 #include <linux/usb/pd.h>
 #include <linux/usb/role.h>
 #include <linux/usb/tcpci.h>
+#include <linux/usb/typec_dp.h>
 #include <linux/workqueue.h>
 
 /*
@@ -225,6 +226,42 @@ static const struct software_node mt6375_tcpc_connector_node = {
 	.name = "connector",
 	.properties = mt6375_tcpc_connector_props,
 	.parent = &mt6375_tcpc_root_node,
+};
+
+/*
+ * Declare DisplayPort as a port alternate mode (DFP_D, DP signalling,
+ * receptacle, pin assignments C/D/E) so typec_displayport can enter it on
+ * a dock. A Lenovo 40B0 Thunderbolt 4 dock reports all of its modes as
+ * "not attempted" in its Billboard device and keeps the downstream ports of
+ * its USB 2.0 hub without a connection until a host enters one. The DC-1
+ * has no DisplayPort path; the mode only satisfies the dock, and MUSB uses
+ * the USB 2.0 pair, which DP pin assignments leave alone.
+ */
+static const struct property_entry mt6375_tcpc_dp_props[] = {
+	PROPERTY_ENTRY_U16("svid", USB_TYPEC_DP_SID),
+	PROPERTY_ENTRY_U32("vdo", DP_CAP_DFP_D |
+				  (DP_CAP_SIGNALLING_HBR3 << 2) | DP_CAP_RECEPTACLE |
+				  ((BIT(DP_PIN_ASSIGN_C) | BIT(DP_PIN_ASSIGN_D) |
+				    BIT(DP_PIN_ASSIGN_E)) << 8)),
+	{ }
+};
+
+static const struct software_node mt6375_tcpc_altmodes_node = {
+	.name = "altmodes",
+	.parent = &mt6375_tcpc_connector_node,
+};
+
+static const struct software_node mt6375_tcpc_dp_node = {
+	.name = "displayport",
+	.properties = mt6375_tcpc_dp_props,
+	.parent = &mt6375_tcpc_altmodes_node,
+};
+
+static const struct software_node *const mt6375_tcpc_child_nodes[] = {
+	&mt6375_tcpc_connector_node,
+	&mt6375_tcpc_altmodes_node,
+	&mt6375_tcpc_dp_node,
+	NULL
 };
 
 /*
@@ -416,7 +453,7 @@ static int mt6375_tcpc_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "failed to add the connector swnode\n");
-	ret = software_node_register(&mt6375_tcpc_connector_node);
+	ret = software_node_register_node_group(mt6375_tcpc_child_nodes);
 	if (ret)
 		goto err_remove_swnode;
 
@@ -444,7 +481,7 @@ static int mt6375_tcpc_probe(struct platform_device *pdev)
 err_unregister_port:
 	tcpci_unregister_port(tcpc->tcpci);
 err_unregister_connector:
-	software_node_unregister(&mt6375_tcpc_connector_node);
+	software_node_unregister_node_group(mt6375_tcpc_child_nodes);
 err_remove_swnode:
 	device_remove_software_node(&pdev->dev);
 	return ret;
@@ -457,7 +494,7 @@ static void mt6375_tcpc_remove(struct platform_device *pdev)
 	power_supply_unreg_notifier(&tcpc->psy_nb);
 	cancel_delayed_work_sync(&tcpc->poll);
 	tcpci_unregister_port(tcpc->tcpci);
-	software_node_unregister(&mt6375_tcpc_connector_node);
+	software_node_unregister_node_group(mt6375_tcpc_child_nodes);
 	device_remove_software_node(&pdev->dev);
 }
 
